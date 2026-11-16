@@ -1482,9 +1482,12 @@ impl IntelPro1000Device {
             IntelPro1000Registers::RxDescLow as u16,
             (rxaddr & 0xFFFFFFFF) as u32,
         );
+        // The address must be widened before the shift: on a 32 bit target `rxaddr` is a `usize`
+        // only 32 bits wide, and shifting it by 32 discards the count, which would program the low
+        // address into the high half of the ring base.
         bar0.write(
             IntelPro1000Registers::RxDescHigh as u16,
-            (rxaddr >> 32) as u32,
+            ((rxaddr as u64) >> 32) as u32,
         );
         bar0.write(
             IntelPro1000Registers::RxDescLen as u16,
@@ -1530,9 +1533,10 @@ impl IntelPro1000Device {
                 IntelPro1000Registers::TxDescLow as u16,
                 (txaddr & 0xFFFFFFFF) as u32,
             );
+            // See [Self::init_rx] for why the address is widened first.
             bar0.write(
                 IntelPro1000Registers::TxDescHigh as u16,
-                (txaddr >> 32) as u32,
+                ((txaddr as u64) >> 32) as u32,
             );
             let desclen = core::mem::size_of::<TxBuffer>() as u32 * txbuf.count() as u32;
             bar0.write(IntelPro1000Registers::TxDescLen as u16, desclen);
