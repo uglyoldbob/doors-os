@@ -33,6 +33,7 @@ impl Ltdc {
         }
     }
 
+    /// Write a register
     fn write(&mut self, i: usize, val: u32) {
         unsafe { core::ptr::write_volatile(&mut self.regs.regs[i], val) };
     }
@@ -53,6 +54,7 @@ impl Ltdc {
         self.cc.disable_clock(5 * 32 + 26);
     }
 
+    /// Configure the ltdc timing and window registers for the specified resolution
     pub fn configure(&mut self, resolution: &super::super::ScreenResolution) {
         let v = (resolution.hsync as u32 - 1) << 16 | (resolution.vsync as u32 - 1);
         self.write(2, v);
@@ -117,7 +119,7 @@ impl Ltdc {
 
 /// The provider for dcs commands
 pub struct DcsProvider {
-    // The internals for the hardware
+    /// The dsi hardware used to send and receive packets
     internals: LockedArc<ModuleInternals>,
 }
 
@@ -147,6 +149,7 @@ struct DsiRegisters {
     regs: [u32; 269],
 }
 
+/// The shared memory mapped registers of the dsi hardware
 struct ModuleInternals {
     /// The registers for the hardware
     regs: &'static mut DsiRegisters,
@@ -258,7 +261,7 @@ pub struct Module {
     cc: alloc::boxed::Box<crate::modules::clock::ClockProvider>,
     /// The input clocks. 0 is the optional clock for the byte clock, 1 is the input to the pll
     iclk: [alloc::boxed::Box<crate::modules::clock::ClockRef>; 2],
-    // The internals for the hardware
+    /// The shared dsi hardware registers
     internals: LockedArc<ModuleInternals>,
     /// The related ltdc hardware
     ltdc: LockedArc<Ltdc>,
@@ -528,6 +531,7 @@ impl Module {
         }
     }
 
+    /// Get the input divider of the pll
     fn get_input_divider(&self) -> u32 {
         let internals = self.internals.sync_lock();
         let v = unsafe { core::ptr::read_volatile(&internals.regs.regs[268]) };

@@ -1202,6 +1202,7 @@ fn modify_page_tables<F: FnMut(usize, &mut PageTable, usize) -> Result<(), ()>>(
 
 /// Responsible for mapping physical memory to virtual memory
 pub struct VirtualMemoryMapper<'a> {
+    /// The page table manager used to walk and extend the page tables
     ptm: &'a Locked<PagingTableManager<'a>>,
 }
 

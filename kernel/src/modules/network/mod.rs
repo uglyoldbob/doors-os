@@ -366,6 +366,7 @@ pub struct UdpPacketHeader {
 /// A udp packet
 #[derive(Debug)]
 pub struct UdpPacket {
+    /// The header of the packet
     header: UdpPacketHeader,
     /// The actual packet data
     data: Box<[u8]>,
@@ -374,6 +375,7 @@ pub struct UdpPacket {
 /// A udp packet
 #[derive(Debug)]
 pub struct UdpPacketReference<'a> {
+    /// The header of the packet
     header: UdpPacketHeader,
     /// The actual packet data
     data: &'a [u8],
@@ -925,8 +927,11 @@ impl RawEthernetPacket {
 
 /// For sending and receiving udp frames
 pub struct UdpLayer {
+    /// The ipv4 layer the datagrams are carried over
     ipv4: Ip4Layer,
+    /// The port datagrams are sent from
     source: u16,
+    /// The port datagrams are sent to
     destin: u16,
     /// The receiver side of packets sent to us
     recv: StreamReader<UdpPacket>,
@@ -1016,8 +1021,11 @@ impl UdpLayer {
 
 /// For sending and receiving ipv4 frames
 pub struct Ip4Layer {
+    /// The ethernet layer the ipv4 packets are carried over
     ethernet: EthernetLayer,
+    /// The ip address packets are sent to
     dest: core::net::IpAddr,
+    /// The ip address packets are sent from
     src: core::net::IpAddr,
 }
 
@@ -1111,7 +1119,9 @@ impl Ip4Layer {
 
 /// For sending and receiving raw ethernet frames
 pub struct EthernetLayer {
+    /// The mac address packets are sent to
     dest: MacAddress,
+    /// The mac address packets are sent from
     src: MacAddress,
     /// The sender to send packets with
     sender: IrqStreamWriter<RawEthernetPacket>,

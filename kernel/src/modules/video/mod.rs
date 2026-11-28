@@ -478,7 +478,8 @@ where
                 if px >= FRAMEBUFFER_WIDTH || py >= FRAMEBUFFER_HEIGHT {
                     continue;
                 }
-                self.fb.write_pixel(px, py, FullColor::<u32>::new(0x00ff_ffff));
+                self.fb
+                    .write_pixel(px, py, FullColor::<u32>::new(0x00ff_ffff));
             }
         }
         self.cursor_x += w + CHAR_SPACING;

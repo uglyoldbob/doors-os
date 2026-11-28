@@ -2,15 +2,20 @@
 
 use crate::LockedArc;
 
+/// The memory mapped registers of the reset and clock hardware
 struct Registers {
+    /// The raw registers of the peripheral
     regs: [u32; 37],
 }
 
 /// The reset and control hardware
 pub struct Module<'a> {
+    /// The memory mapped registers for the hardware
     registers: &'a mut Registers,
 }
 
+/// Convert a peripheral index into the number of the register that controls it and the bit
+/// within that register
 fn calc_clock_register(i: usize) -> (usize, u32) {
     let index = i / 32;
     let i = i % 32;

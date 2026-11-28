@@ -4,20 +4,24 @@ use crate::LockedArc;
 
 /// The register set for the usart hardware
 struct UsartRegisters {
+    /// The raw registers of the peripheral
     regs: [u32; 11],
 }
 
 impl UsartRegisters {
+    /// Is the transmit data register empty
     fn tx_empty(&self) -> bool {
         let v = unsafe { core::ptr::read_volatile(&self.regs[7]) };
         (v & 1 << 7) != 0
     }
 
+    /// Enable the transmitter
     fn enable_tx(&mut self) {
         let v = unsafe { core::ptr::read_volatile(&self.regs[0]) };
         unsafe { core::ptr::write_volatile(&mut self.regs[0], v | 8) };
     }
 
+    /// Disable the transmitter
     fn disable_tx(&mut self) {
         let v = unsafe { core::ptr::read_volatile(&self.regs[0]) };
         unsafe { core::ptr::write_volatile(&mut self.regs[0], v & !8) };

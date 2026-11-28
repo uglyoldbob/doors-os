@@ -36,6 +36,7 @@ mod reg {
 
 /// The register set for an advanced control timer (tim1/tim8)
 struct Registers {
+    /// The raw registers of the peripheral
     regs: [u32; 64],
 }
 
@@ -365,11 +366,9 @@ impl super::TimerTrait for LockedArc<TimerGroup> {
                     super::TimerCallback2WithUsage::None
                 }
             }
-            super::TimerCallbackWithUsage::Multiple(a) => {
-                super::TimerCallback2WithUsage::Multiple(Arc::new(Box::new(move || {
-                    a(weak.clone())
-                })))
-            }
+            super::TimerCallbackWithUsage::Multiple(a) => super::TimerCallback2WithUsage::Multiple(
+                Arc::new(Box::new(move || a(weak.clone()))),
+            ),
             super::TimerCallbackWithUsage::None => super::TimerCallback2WithUsage::None,
         };
         let irq_registered = s.irq_registered;
@@ -539,7 +538,8 @@ impl super::TimerInstanceTrait for Arc<Timer> {
         t.start_timer();
         // Publish the period so the interrupt handler can re-arm this channel when it has to
         // bail out without the group lock.
-        TICK_COUNTS[self.index as usize].store(counts as u32, core::sync::atomic::Ordering::Relaxed);
+        TICK_COUNTS[self.index as usize]
+            .store(counts as u32, core::sync::atomic::Ordering::Relaxed);
         TICK_ARMED.fetch_or(
             1u32 << TimerGroup::cc_bit(self.index),
             core::sync::atomic::Ordering::Relaxed,

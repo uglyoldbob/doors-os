@@ -29,6 +29,7 @@ pub enum VirtualMemoryMapper<'a> {
 /// A mapper that does nothing, used on hardware without a memory management unit
 #[cfg(kernel_machine = "stm32f769i-disco")]
 struct NullMapper<'a> {
+    /// Marker that makes the struct use its lifetime parameter
     _m: core::marker::PhantomData<&'a ()>,
 }
 

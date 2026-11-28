@@ -513,6 +513,7 @@ impl boot::X86System<'_> {
 }
 
 impl boot::X86System<'_> {
+    /// Look for a local apic in the madt and build the driver for it if one is present
     fn get_lapic(
         &self,
         acpi: &AcpiTables<Acpi>,
@@ -543,6 +544,7 @@ impl boot::X86System<'_> {
         None
     }
 
+    /// Look for an io apic in the madt and build the driver for it if one is present
     fn get_ioapic(
         &self,
         acpi: &AcpiTables<Acpi>,

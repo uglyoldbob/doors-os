@@ -79,6 +79,7 @@ pub trait ArbitraryTimerTrait {
     async fn delay_ms_async(&self, ms: u32);
 }
 
+/// Find and reserve the first available timer that supports arbitrary timing for the given number of milliseconds.
 async fn get_async_timer(ms: u32) -> Option<TimerInstance> {
     let mut timers = crate::kernel::TIMERS.lock().await;
     for t in timers.iter_mut() {
@@ -211,7 +212,9 @@ impl TimerInstance {
     pub fn downgrade(&self) -> WeakTimerInstance {
         match self {
             #[cfg(kernel_machine = "stm32f769i-disco")]
-            Self::BasicStm327f69Timer(a) => WeakTimerInstance::BasicStm327f69Timer(Arc::downgrade(a)),
+            Self::BasicStm327f69Timer(a) => {
+                WeakTimerInstance::BasicStm327f69Timer(Arc::downgrade(a))
+            }
             #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
             Self::X86PitTimer(a) => WeakTimerInstance::X86PitTimer(Arc::downgrade(a)),
             #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]

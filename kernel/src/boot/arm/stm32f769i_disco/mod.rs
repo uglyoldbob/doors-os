@@ -18,132 +18,258 @@ extern "C" {
 /// The definition of the isr table, starting at the nmi handler.
 #[allow(dead_code)]
 struct IsrTable {
+    /// The non maskable interrupt handler.
     nmi: extern "C" fn(),
+    /// The hard fault handler.
     hardfault: extern "C" fn(),
+    /// The memory management fault handler.
     memory: extern "C" fn(),
+    /// The bus fault handler.
     bus_fault: extern "C" fn(),
+    /// The usage fault handler.
     use_fault: extern "C" fn(),
+    /// Reserved vector.
     reserved1_1: u32,
+    /// Reserved vector.
     reserved1_2: u32,
+    /// Reserved vector.
     reserved1_3: u32,
+    /// Reserved vector.
     reserved1_4: u32,
+    /// The supervisor call handler.
     service: extern "C" fn(),
+    /// The debug monitor handler.
     debug: extern "C" fn(),
+    /// Reserved vector.
     reserved2: u32,
+    /// The pending supervisor call handler.
     pending: extern "C" fn(),
+    /// The system tick timer handler.
     systick: extern "C" fn(),
+    /// The window watchdog interrupt handler.
     watchdog: extern "C" fn(),
+    /// The programmable voltage detector interrupt handler.
     pvd: extern "C" fn(),
+    /// The tamper and timestamp interrupt handler.
     tamp_stamp: extern "C" fn(),
+    /// The RTC wakeup interrupt through the EXTI line handler.
     rtc_wakeup: extern "C" fn(),
+    /// The flash memory interrupt handler.
     flash: extern "C" fn(),
+    /// The reset and clock controller interrupt handler.
     rcc: extern "C" fn(),
+    /// The external interrupt line 0 handler.
     exti0: extern "C" fn(),
+    /// The external interrupt line 1 handler.
     exti1: extern "C" fn(),
+    /// The external interrupt line 2 handler.
     exti2: extern "C" fn(),
+    /// The external interrupt line 3 handler.
     exti3: extern "C" fn(),
+    /// The external interrupt line 4 handler.
     exti4: extern "C" fn(),
+    /// The DMA1 stream 0 interrupt handler.
     dma1_0: extern "C" fn(),
+    /// The DMA1 stream 1 interrupt handler.
     dma1_1: extern "C" fn(),
+    /// The DMA1 stream 2 interrupt handler.
     dma1_2: extern "C" fn(),
+    /// The DMA1 stream 3 interrupt handler.
     dma1_3: extern "C" fn(),
+    /// The DMA1 stream 4 interrupt handler.
     dma1_4: extern "C" fn(),
+    /// The DMA1 stream 5 interrupt handler.
     dma1_5: extern "C" fn(),
+    /// The DMA1 stream 6 interrupt handler.
     dma1_6: extern "C" fn(),
+    /// The ADC1, ADC2 and ADC3 interrupt handler.
     adc: extern "C" fn(),
+    /// The CAN1 transmit mailbox interrupt handler.
     can1_tx: extern "C" fn(),
+    /// The CAN1 receive mailbox 0 interrupt handler.
     can1_rx0: extern "C" fn(),
+    /// The CAN1 receive mailbox 1 interrupt handler.
     can1_rx1: extern "C" fn(),
+    /// The CAN1 serial communication error interrupt handler.
     can1_sce: extern "C" fn(),
+    /// The external interrupt line 5 to 9 handler.
     exti5_9: extern "C" fn(),
+    /// The TIM1 break and TIM9 interrupt handler.
     tim1_9_brk: extern "C" fn(),
+    /// The TIM1 update and TIM10 interrupt handler.
     tim1_10_update: extern "C" fn(),
+    /// The TIM1 trigger and commutation and TIM11 interrupt handler.
     tim1_11_trigger_commutation: extern "C" fn(),
+    /// The TIM1 capture compare interrupt handler.
     tim1_cc: extern "C" fn(),
+    /// The TIM2 timer interrupt handler.
     tim2: extern "C" fn(),
+    /// The TIM3 timer interrupt handler.
     tim3: extern "C" fn(),
+    /// The TIM4 timer interrupt handler.
     tim4: extern "C" fn(),
+    /// The I2C1 event interrupt handler.
     i2c1_event: extern "C" fn(),
+    /// The I2C1 error interrupt handler.
     i2c1_err: extern "C" fn(),
+    /// The I2C2 event interrupt handler.
     i2c2_event: extern "C" fn(),
+    /// The I2C2 error interrupt handler.
     i2c2_err: extern "C" fn(),
+    /// The SPI1 interrupt handler.
     spi1: extern "C" fn(),
+    /// The SPI2 interrupt handler.
     spi2: extern "C" fn(),
+    /// The USART1 interrupt handler.
     usart1: extern "C" fn(),
+    /// The USART2 interrupt handler.
     usart2: extern "C" fn(),
+    /// The USART3 interrupt handler.
     usart3: extern "C" fn(),
+    /// The external interrupt line 10 to 15 handler.
     exti10_15: extern "C" fn(),
+    /// The RTC alarm interrupt through the EXTI line handler.
     rtc_alarm: extern "C" fn(),
+    /// The USB OTG full speed wakeup through the EXTI line interrupt handler.
     usb_otg_fs_wakeup: extern "C" fn(),
+    /// The TIM8 break and TIM12 interrupt handler.
     tim8_12_break: extern "C" fn(),
+    /// The TIM8 update and TIM13 interrupt handler.
     tim8_13_update: extern "C" fn(),
+    /// The TIM8 trigger and commutation and TIM14 interrupt handler.
     tim8_14_trigger_commutation: extern "C" fn(),
+    /// The TIM8 capture compare interrupt handler.
     tim8_cc: extern "C" fn(),
+    /// The DMA1 stream 7 interrupt handler.
     dma1_7: extern "C" fn(),
+    /// The flexible memory controller interrupt handler.
     fmc: extern "C" fn(),
+    /// The SDMMC1 interrupt handler.
     sdmmc1: extern "C" fn(),
+    /// The TIM5 timer interrupt handler.
     tim5: extern "C" fn(),
+    /// The SPI3 interrupt handler.
     spi3: extern "C" fn(),
+    /// The UART4 interrupt handler.
     uart4: extern "C" fn(),
+    /// The UART5 interrupt handler.
     uart5: extern "C" fn(),
+    /// The TIM6 timer and digital to analog converter interrupt handler.
     tim6_dac: extern "C" fn(),
+    /// The TIM7 timer interrupt handler.
     tim7: extern "C" fn(),
+    /// The DMA2 stream 0 interrupt handler.
     dma2_0: extern "C" fn(),
+    /// The DMA2 stream 1 interrupt handler.
     dma2_1: extern "C" fn(),
+    /// The DMA2 stream 2 interrupt handler.
     dma2_2: extern "C" fn(),
+    /// The DMA2 stream 3 interrupt handler.
     dma2_3: extern "C" fn(),
+    /// The DMA2 stream 4 interrupt handler.
     dma2_4: extern "C" fn(),
+    /// The Ethernet interrupt handler.
     eth: extern "C" fn(),
+    /// The Ethernet wakeup through the EXTI line interrupt handler.
     eth_wakeup: extern "C" fn(),
+    /// The CAN2 transmit mailbox interrupt handler.
     can2_tx: extern "C" fn(),
+    /// The CAN2 receive mailbox 0 interrupt handler.
     can2_rx0: extern "C" fn(),
+    /// The CAN2 transmit mailbox 0 interrupt handler.
     can2_tx0: extern "C" fn(),
+    /// The CAN2 serial communication error interrupt handler.
     can2_sce: extern "C" fn(),
+    /// The USB OTG full speed interrupt handler.
     usb_otg_fs: extern "C" fn(),
+    /// The DMA2 stream 5 interrupt handler.
     dma2_5: extern "C" fn(),
+    /// The DMA2 stream 6 interrupt handler.
     dma2_6: extern "C" fn(),
+    /// The DMA2 stream 7 interrupt handler.
     dma2_7: extern "C" fn(),
+    /// The USART6 interrupt handler.
     usart6: extern "C" fn(),
+    /// The I2C3 event interrupt handler.
     i2c3_event: extern "C" fn(),
+    /// The I2C3 error interrupt handler.
     i2c3_error: extern "C" fn(),
+    /// The USB OTG endpoint 1 OUT interrupt handler.
     usb_otg_ep1_out: extern "C" fn(),
+    /// The USB OTG endpoint 1 IN interrupt handler.
     usb_otg_ep1_in: extern "C" fn(),
+    /// The USB OTG high speed wakeup through the EXTI line interrupt handler.
     usb_otg_hs_wakeup: extern "C" fn(),
+    /// The USB OTG high speed interrupt handler.
     usb_otg_hs: extern "C" fn(),
+    /// The digital camera interface interrupt handler.
     dcmi: extern "C" fn(),
+    /// The cryptography processor interrupt handler.
     cryp: extern "C" fn(),
+    /// The hash processor and random number generator interrupt handler.
     hash_rng: extern "C" fn(),
+    /// The floating point unit interrupt handler.
     fpu: extern "C" fn(),
+    /// The UART7 interrupt handler.
     uart7: extern "C" fn(),
+    /// The UART8 interrupt handler.
     uart8: extern "C" fn(),
+    /// The SPI4 interrupt handler.
     spi4: extern "C" fn(),
+    /// The SPI5 interrupt handler.
     spi5: extern "C" fn(),
+    /// The SPI6 interrupt handler.
     spi6: extern "C" fn(),
+    /// The SAI1 serial audio interface interrupt handler.
     sai1: extern "C" fn(),
+    /// The LCD TFT display controller interrupt handler.
     lcd_tft: extern "C" fn(),
+    /// The LCD TFT display controller error interrupt handler.
     lcd_tft_error: extern "C" fn(),
+    /// The DMA2D 2D graphics accelerator interrupt handler.
     dma2d: extern "C" fn(),
+    /// The Quad-SPI interrupt handler.
     quadspi: extern "C" fn(),
+    /// The low power timer 1 interrupt handler.
     lp_tim1: extern "C" fn(),
+    /// The HDMI CEC interrupt handler.
     hdmi_cec: extern "C" fn(),
+    /// The I2C4 event interrupt handler.
     i2c4_event: extern "C" fn(),
+    /// The I2C4 error interrupt handler.
     i2c4_error: extern "C" fn(),
+    /// The S/PDIF receiver interrupt handler.
     spdifrx: extern "C" fn(),
+    /// The DSI host controller interrupt handler.
     dsi: extern "C" fn(),
+    /// The DFSDM1 filter 0 interrupt handler.
     dfsdm1_0: extern "C" fn(),
+    /// The DFSDM1 filter 1 interrupt handler.
     dfsdm1_1: extern "C" fn(),
+    /// The DFSDM1 filter 2 interrupt handler.
     dfsdm1_2: extern "C" fn(),
+    /// The DFSDM1 filter 3 interrupt handler.
     dfsdm1_3: extern "C" fn(),
+    /// The SDMMC2 interrupt handler.
     sdmmc2: extern "C" fn(),
+    /// The CAN3 transmit mailbox interrupt handler.
     can3_tx: extern "C" fn(),
+    /// The CAN3 receive mailbox 0 interrupt handler.
     can3_rx0: extern "C" fn(),
+    /// The CAN3 receive mailbox 1 interrupt handler.
     can3_rx1: extern "C" fn(),
+    /// The CAN3 serial communication error interrupt handler.
     can3_sce: extern "C" fn(),
+    /// The JPEG codec interrupt handler.
     jpeg: extern "C" fn(),
+    /// The MDIO slave interrupt handler.
     mdios: extern "C" fn(),
 }
 
 impl IsrTable {
+    /// Builds the interrupt vector table: the NMI entry points at the board's NMI handler,
+    /// every other vector points at the shared interrupt dispatcher, and the reserved slots
+    /// are zeroed.
     const fn build() -> Self {
         Self {
             nmi: nmi_handler,

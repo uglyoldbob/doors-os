@@ -408,6 +408,8 @@ impl<'a, T> FixedSizeAllocator<'a, T> {
         }
     }
 
+    /// Take the first free block out of the pool. The layout must fit in a single block of
+    /// the pool, otherwise an allocation error is returned.
     fn run_allocation(
         &mut self,
         layout: core::alloc::Layout,
@@ -437,6 +439,11 @@ impl<'a, T> FixedSizeAllocator<'a, T> {
         return Err(core::alloc::AllocError);
     }
 
+    /// Return a block to the pool. The pointer must have been returned by run_allocation
+    /// for this pool.
+    ///
+    /// # Safety
+    /// The pointer must point into the memory region of this pool.
     unsafe fn run_deallocation(
         &mut self,
         ptr: core::ptr::NonNull<u8>,

@@ -8,6 +8,7 @@ use crate::{
     IrqGuardedInner,
 };
 
+/// The registers of a single hpet channel.
 #[repr(C)]
 struct HpetChannelRegisters {
     /// configuration and capabilities of the channel
@@ -51,14 +52,21 @@ struct HpetRegisters {
 /// Verifies that a PageTable is the correct size
 const _HPET_SIZE_CHECKER: [u8; 0x100 + 0x20 * 32] = [0; core::mem::size_of::<HpetRegisters>()];
 
+/// The mutable state of the hpet that is accessed with interrupts disabled.
 struct HpetData {
+    /// The memory mapped registers of the hpet.
     registers: &'static mut HpetRegisters,
+    /// The timer callback for each of the 32 channels.
     handlers: [super::TimerCallback2WithUsage; 32],
+    /// The waker for each channel that is asynchronously waiting on the counter.
     wakers: [Option<Waker>; 32],
+    /// Bitmask of the channels that are currently in use.
     channels_used: u32,
 }
 
+/// The state of the hpet shared by the channels created from it.
 struct HpetInternal {
+    /// The interrupt-protected hpet data.
     data: IrqGuarded<HpetData>,
     /// irq numbers
     irqs: [u8; 32],
@@ -86,7 +94,9 @@ impl HpetInternal {
 
 /// The main struct for the hpet implementation
 pub struct Hpet {
+    /// The shared internal state of the hpet.
     internal: Arc<HpetInternal>,
+    /// The irq numbers used by the hpet channels.
     irqs: Vec<u8>,
 }
 
@@ -190,6 +200,7 @@ impl Hpet {
         ));
     }
 
+    /// Handle an hpet interrupt by clearing the interrupt status of the fired channel and waking or calling its handler.
     #[inline(never)]
     fn handle_interrupt(s: &Arc<HpetInternal>) {
         let mut this = s.data.interrupt_access();
@@ -215,16 +226,23 @@ impl Hpet {
 
 /// A single timer channel for the hpet timer
 pub struct HpetChannel {
+    /// The index of this channel.
     index: u8,
+    /// The irq number this channel raises its interrupt on.
     irq: u8,
+    /// The shared internal state of the hpet.
     internal: Arc<HpetInternal>,
+    /// The number of ticks a oneshot interval for this channel lasts.
     interval: u64,
 }
 
 /// The future used for delaying a certain period of time, asynchronously
 struct HpetChannelFuture {
+    /// The index of the channel this future waits on.
     index: u8,
+    /// The shared internal state of the hpet.
     internal: Arc<HpetInternal>,
+    /// The main counter value at which the delay is finished.
     newval: u64,
 }
 

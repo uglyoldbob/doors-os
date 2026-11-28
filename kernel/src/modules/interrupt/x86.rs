@@ -7,8 +7,10 @@ use crate::{
     IrqGuardedUse,
 };
 
+/// The memory mapped local apic register file.
 #[repr(C)]
 struct LocalApicRegisters {
+    /// The local apic registers, indexed by register number.
     registers: [u32; 256],
 }
 
@@ -70,8 +72,11 @@ bitfield::bitfield! {
 
 /// The local apic struct
 pub struct LocalApic {
+    /// The guarded memory mapped local apic registers.
     regs: IrqGuarded<&'static mut LocalApicRegisters>,
+    /// The io apic the irqs are routed through, if one was registered.
     ioapic: Option<IoApic>,
+    /// The original pic, kept so it stays disabled now that the apic handles the irqs.
     pic: Option<Pic>,
 }
 
@@ -154,6 +159,7 @@ impl LocalApic {
             .as_u64() as usize
     }
 
+    /// Get the apic base address from the apic base model specific register.
     #[cfg(target_arch = "x86")]
     fn get_base() -> usize {
         let a = unsafe { x86::msr::rdmsr(x86::msr::IA32_APIC_BASE) };
@@ -240,21 +246,39 @@ impl LocalApic {
 
 /// The io apic for x86
 pub struct IoApicInner {
+    /// The memory mapped register that selects which io apic register the data window
+    /// gives access to.
     reg_sel: &'static mut u8,
+    /// The memory mapped data window for the currently selected io apic register.
     data: &'static mut u32,
+    /// The register index currently selected, used to skip rewriting it when it has not
+    /// changed.
     last_register: u8,
+    /// The number of redirection entries the io apic implements.
     num_irq: u8,
 }
 
 /// The io apic for x86
 pub struct IoApic {
+    /// The guarded memory mapped io apic registers.
     inner: crate::IrqGuarded<IoApicInner>,
+    /// Maps a legacy irq number to the io apic entry it is routed to, from the interrupt
+    /// source overrides.
     overrides: BTreeMap<u8, u32>,
 }
 
+/// How the destination field of a redirection entry is interpreted.
 enum InterruptMode {
-    Logical { apic_id: u8 },
-    Physical { processors: u8 },
+    /// Deliver to a set of processors addressed by their logical apic id.
+    Logical {
+        /// The logical apic id to deliver the interrupt to.
+        apic_id: u8,
+    },
+    /// Deliver to a set of processors addressed by their physical apic id.
+    Physical {
+        /// The physical destination field selecting the target processors.
+        processors: u8,
+    },
 }
 
 impl IoApic {
@@ -295,6 +319,8 @@ impl IoApic {
         entry.vector()
     }
 
+    /// Writes the redirection entry of an irq so that it is delivered to the `dest`
+    /// vector using the given destination `mode`, leaving it masked.
     fn map_irq(&mut self, mode: InterruptMode, irq: u8, dest: u8) {
         crate::VGA.print_str(&alloc::format!("IOAPIC MAT {} to {}\r\n", irq, dest));
         let mut this = self.inner.interrupt_access();
@@ -390,11 +416,13 @@ impl IoApicInner {
         }
     }
 
+    /// Reads the io apic register selected by `index`.
     fn read_register(&mut self, index: u8) -> u32 {
         self.switch_registers(index);
         unsafe { core::ptr::read_volatile(self.data) }
     }
 
+    /// Writes the io apic register selected by `index`.
     fn write_register(&mut self, index: u8, val: u32) {
         self.switch_registers(index);
         unsafe { core::ptr::write_volatile(self.data, val) };

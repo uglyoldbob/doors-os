@@ -326,6 +326,7 @@ impl<'a> Executor<'a> {
 /// Represents the global executor for the kernel
 /// This will become more complicated when multi-processor support is added.
 pub struct GlobalExecutor {
+    /// The executor that the tasks of this global executor are run on
     executor: crate::LockedArc<Executor<'static>>,
     /// The list of all tasks specific to this executor
     local_tasks: crate::LockedArc<alloc::collections::BTreeMap<TaskId, AsyncTask<'static>>>,

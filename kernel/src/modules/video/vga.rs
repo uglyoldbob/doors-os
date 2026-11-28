@@ -130,7 +130,6 @@ impl super::TextDisplayTrait for X86VgaWithFont<super::pixels::Palette<u8>> {
     }
 }
 
-
 impl X86VgaMode {
     /// Copy the font data to local memory
     fn copy_font_data(&mut self) {

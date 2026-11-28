@@ -65,8 +65,8 @@ acpi = true
 gdbstub = false        # must be true for `make gdb` (kernel-side gdbstub)
 mm_debug = false
 test = false           # true => the self-test kernel variety
-network = true
-modules = ["hpet", "intelpro1000"]
+network = true         # must be true whenever a network module is listed
+modules = ["hpet", "pci", "intelpro1000"]
 
 [disk.unique.Cd]                         # or [disk.unique.Network]
 kernel_path = "./build/iso/boot/kernel"
@@ -87,6 +87,11 @@ serial_ports = [0, 2]  # indices into local_config.toml serial_ports
 Note the indirection: `[target.config]` selects *indexes* into the host's device lists, so
 the same machine config works on different hosts. Emulator-specific structs
 (`Qemu`/`Bochs`/`VirtualBox`) currently carry no fields.
+
+`modules` entries have dependencies, and the kernel will not build if they are not satisfied:
+`intelpro1000` is a PCI driver, so it needs `pci` (enforced by `module_requires!`, which emits a
+`compile_error!`), and it lives under `modules::network`, which is gated by the `network` config
+flag rather than by `modules`. So `intelpro1000` requires both `pci` and `network = true`.
 
 ---
 
@@ -165,7 +170,24 @@ toolchains (`kernel/rust-toolchain.toml` → nightly, `user/rust-toolchain.toml`
   listing. Read the printed listing rather than guessing config names.
 - **Windows paths are only half-supported.** The network (`PXE`) disk builder hits
   `todo!()` on Windows; CD images on Windows are produced by `cargo run --bin imager`
-  instead of `grub-mkrescue`.
+  instead of `grub-mkrescue`. On Windows there is normally no `make`: configure with
+  `cmake .` and build a target with `cmake --build . --target <name> --config Release`.
+- **A `tap` netdev silently makes `run` unbootable on a host with no tap device.** The
+  generated QEMU line uses whatever `net_type` the referenced `[[net_devs]]` entry has. To
+  boot by hand without one, replace the netdev with slirp: `-netdev user,id=u1 -device
+  e1000,netdev=u1`.
+- **Network init is slow, not hung.** The pro/1000 driver resets the device with
+  `yield_delay` loops of 20 000 raw yields each, interleaved with every other task, so on
+  QEMU the driver only reaches `EEPROM DETECTED` roughly 40 s after `The irq line is`. A
+  boot test that is killed after half a minute looks like a dead driver when it is not.
+- **Kernel `print!` goes to the serial log, so headless boot testing works.** Run QEMU with
+  `-display none -serial file:serial.log` and read that file (give the `-D` log a *different*
+  path: on Windows the second open of the same file fails and QEMU exits immediately).
+  To prove the NIC really did
+  something, add `-object filter-dump,id=d0,netdev=u1,file=out.pcap` (a captured frame means
+  DMA and transmit work) and `-trace enable='pci_cfg_*',file=cfg.trace` for config-space
+  traffic. The legacy `-device e1000` model has no MMIO trace events, so register values can
+  only be read from the driver's own `dump_registers` output, which needs debug printing on.
 
 ---
 

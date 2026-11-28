@@ -6,6 +6,7 @@ use crate::modules::gpio::GpioPinTrait;
 
 /// The registers for the peripheral.
 pub struct Registers {
+    /// The raw registers of the peripheral
     regs: [u32; 10],
 }
 

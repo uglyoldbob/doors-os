@@ -26,6 +26,7 @@ pub struct PitInner {
 
 /// a pit channel
 pub struct PitChannel {
+    /// The interrupt-protected inner state of the pit.
     inner: Arc<IrqGuarded<PitInner>>,
 }
 

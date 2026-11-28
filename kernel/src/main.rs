@@ -193,6 +193,8 @@ fn test_function() {
     }
 }
 
+/// A task that prints asynchronously with a delay between each print, used to check that
+/// async timer wakes work
 async fn async_test_function() {
     for i in 0..10 {
         crate::VGA.print_str(&alloc::format!("Test async print {} with delay\r\n", i));

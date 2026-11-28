@@ -5,6 +5,7 @@ use crate::{
     IrqStreamWriter, Locked,
 };
 
+/// The ports of the ps2 controller
 struct Registers {
     /// The data port for the controller
     data_port: IoPortRef<u8>,
@@ -83,6 +84,7 @@ impl Ps2 {
         &self.inner.stream.0
     }
 
+    /// Read the byte the controller is offering and push it onto the keyboard stream
     fn handle_interrupt(s: &Arc<Ps2Inner>) {
         use crate::common::IoReadWrite;
         let b = s
@@ -94,6 +96,7 @@ impl Ps2 {
         let _ = s.stream.1.push_interrupt(b);
     }
 
+    /// Read a byte directly from the data port of the controller
     fn read_buffer(&self) -> u8 {
         use crate::common::IoReadWrite;
         let p = self.inner.registers.access();
@@ -112,6 +115,8 @@ impl Ps2 {
             .port_write(cmd);
     }
 
+    /// Send a command followed by a data byte, waiting for the input buffer to empty in
+    /// between
     fn send_command2(&self, cmd1: u8, cmd2: u8) {
         use crate::common::IoReadWrite;
         let p = self.inner.registers.access();
@@ -121,6 +126,7 @@ impl Ps2 {
         p.data_port.port_write(cmd2);
     }
 
+    /// Wait for the controller to have a response available and read it
     fn read_response(&self) -> u8 {
         use crate::common::IoReadWrite;
         let p = self.inner.registers.access();

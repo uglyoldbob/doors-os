@@ -1166,9 +1166,15 @@ impl PciFunction {
             let barspace = if size & 1 == 0 {
                 //memory space
                 let bar = if (orig_bar & 4) != 0 {
-                    let usize: u32 = pci.read_u32(bus.num, dev.dev, self.function, bar);
-                    let bar64 = orig_bar as u64;
-                    let size64 = (size as u64) | ((usize as u64) << 32);
+                    // The sizing mask has to be read back from the upper half of the bar too. The
+                    // low register now holds the low mask, so reading it a second time would use
+                    // the low mask for both halves of the size.
+                    let size_upper: u32 =
+                        pci.read_u32(bus.num, dev.dev, self.function, bar64.unwrap());
+                    // The base is the two halves saved before the sizing mask was written. Without
+                    // the upper half the base of a bar above 4G is truncated to its low 32 bits.
+                    let bar64 = ((upper_orig_bar as u64) << 32) | (orig_bar as u64);
+                    let size64 = (size as u64) | ((size_upper as u64) << 32);
                     let size: u64 = !(size64 & 0xFFFFFFFFFFFFFFF0) + 1;
                     if size64 != 0 {
                         BarSpace::Memory64 {

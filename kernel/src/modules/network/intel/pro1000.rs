@@ -706,6 +706,8 @@ struct IntelPro1000DeviceInternal {
     rxbufs: crate::IrqGuarded<Option<(RxBuffers, u8)>>,
     /// Packet stream
     packet_stream_rx: Locked<Option<IrqStreamReader<super::super::RawEthernetPacket>>>,
+    /// The writer end of the packet stream. The interrupt handler pushes received packets
+    /// into it and the reader end is handed to the network stack.
     packet_stream_tx: IrqStreamWriter<super::super::RawEthernetPacket>,
     /// Packets dropped by the interrupt handler, because the packet spanned descriptors, was
     /// malformed, or because there was no room in the packet stream.

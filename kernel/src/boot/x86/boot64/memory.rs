@@ -1292,6 +1292,7 @@ impl<'a> PagingTableManager<'a> {
 
 /// Responsible for mapping physical memory to virtual memory
 pub struct VirtualMemoryMapper<'a> {
+    /// The page table manager used to walk and extend the page tables
     ptm: &'a Locked<PagingTableManager<'a>>,
 }
 

@@ -2,22 +2,35 @@
 
 use crate::{modules::clock::ClockProviderTrait, LockedArc};
 
+/// The memory mapped registers of a gpio module
 struct GpioRegisters {
+    /// The mode register, which sets the mode of each pin
     mode: u32,
+    /// The output type register
     otype: u32,
+    /// The output speed register
     ospeed: u32,
+    /// The pull-up/pull-down register
     pupd: u32,
+    /// The input data register
     idr: u32,
+    /// The output data register
     odr: u32,
+    /// The bit set/reset register
     bsr: u32,
+    /// The configuration lock register
     lock: u32,
+    /// The alternate function register for pins 0-7
     afrl: u32,
+    /// The alternate function register for pins 8-15
     afrh: u32,
 }
 
 /// A gpio pin for the stm32f769 hardware
 pub struct GpioPin {
+    /// The gpio module that this pin belongs to
     gpioref: LockedArc<Gpio>,
+    /// The index of the pin within its gpio module
     i: u8,
 }
 
@@ -141,6 +154,7 @@ impl Gpio {
         }
     }
 
+    /// Set the speed of a single gpio pin
     fn set_speed(&mut self, i: usize, speed: u32) {
         assert!(i < 16);
         let speed = speed & 3;
