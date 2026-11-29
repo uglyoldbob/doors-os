@@ -21,7 +21,7 @@ struct HpetChannelRegisters {
     dummy: u64,
 }
 
-/// Verifies that a PageTable is the correct size
+/// Verifies that the registers of a single hpet channel are the correct size
 const _HPET_CHANNEL_SIZE_CHECKER: [u8; 0x20] = [0; core::mem::size_of::<HpetChannelRegisters>()];
 
 /// The register for the hpet timer
@@ -49,7 +49,7 @@ struct HpetRegisters {
     channels: [HpetChannelRegisters; 32],
 }
 
-/// Verifies that a PageTable is the correct size
+/// Verifies that the hpet timer registers are the correct size
 const _HPET_SIZE_CHECKER: [u8; 0x100 + 0x20 * 32] = [0; core::mem::size_of::<HpetRegisters>()];
 
 /// The mutable state of the hpet that is accessed with interrupts disabled.

@@ -176,8 +176,8 @@ struct IsrTable {
     can2_tx: extern "C" fn(),
     /// The CAN2 receive mailbox 0 interrupt handler.
     can2_rx0: extern "C" fn(),
-    /// The CAN2 transmit mailbox 0 interrupt handler.
-    can2_tx0: extern "C" fn(),
+    /// The CAN2 receive mailbox 1 interrupt handler.
+    can2_rx1: extern "C" fn(),
     /// The CAN2 serial communication error interrupt handler.
     can2_sce: extern "C" fn(),
     /// The USB OTG full speed interrupt handler.
@@ -351,7 +351,7 @@ impl IsrTable {
             eth_wakeup: default_handler,
             can2_tx: default_handler,
             can2_rx0: default_handler,
-            can2_tx0: default_handler,
+            can2_rx1: default_handler,
             can2_sce: default_handler,
             usb_otg_fs: default_handler,
             dma2_5: default_handler,
