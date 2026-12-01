@@ -255,25 +255,6 @@ impl DmaPage {
     }
 }
 
-/// Used to store an array of items for dma
-///
-/// # Warning
-///
-/// The physical address of the region is looked up from the first virtual address only. The region
-/// can therefore only be handed to a device if it fits within one page and does not straddle a
-/// page boundary; a larger region is not contiguous in physical memory and the device will read
-/// and write page frames belonging to somebody else. New code should use [DmaPage] instead.
-pub struct DmaMemorySlice<T> {
-    /// The starting address for virtual memory address space
-    virt: usize,
-    /// The starting address for physical memory address space
-    phys: usize,
-    /// The size in bytes
-    size: usize,
-    /// The data (in virtual memory space)
-    data: alloc::vec::Vec<T>,
-}
-
 impl PciMemory {
     /// Allocate some pci memory with the given size. TODO implement a 32-bit restricted version of this function.
     pub fn new(size: usize) -> Result<Self, core::alloc::AllocError> {
@@ -290,79 +271,6 @@ impl PciMemory {
             Ok(()) => Ok(unsafe { Self::build_with(va, pa, size) }),
             Err(()) => Err(core::alloc::AllocError),
         }
-    }
-}
-
-impl<T: Default> DmaMemorySlice<T> {
-    /// Construct a new self, with the contents initialized with the default trait
-    pub fn new(quantity: usize) -> Result<Self, core::alloc::AllocError> {
-        Self::new_with(quantity, |_| Ok(T::default()))
-    }
-}
-
-impl<T> DmaMemorySlice<T> {
-    /// Construct a new instance. Should only be used in the memory management code!
-    /// # Safety
-    /// virt should be mapped to phys over a length of size
-    /// this mapping should not be changed over the life of this object
-    pub(super) unsafe fn build_with(
-        virt: usize,
-        phys: usize,
-        size: usize,
-        data: alloc::vec::Vec<T>,
-    ) -> Self {
-        Self {
-            virt,
-            phys,
-            size,
-            data,
-        }
-    }
-
-    /// Construct a new self, initializing each individual element with a closure
-    pub fn new_with(
-        quantity: usize,
-        mut f: impl FnMut(usize) -> Result<T, core::alloc::AllocError>,
-    ) -> Result<Self, core::alloc::AllocError> {
-        let mut b: alloc::vec::Vec<T> = alloc::vec::Vec::with_capacity(quantity);
-        for i in 0..quantity {
-            b.push(f(i)?);
-        }
-        let va = crate::slice_address(b.as_ref());
-        let phys = super::super::PAGING_MANAGER
-            .sync_lock()
-            .lookup_physical_address(va)
-            .ok_or(core::alloc::AllocError)?;
-        let s = unsafe { Self::build_with(va, phys, quantity * core::mem::size_of::<T>(), b) };
-        Ok(s)
-    }
-
-    /// Get the size of the memory area in bytes
-    pub fn size(&self) -> usize {
-        self.size
-    }
-
-    /// Get the starting physical address for the region
-    pub fn phys(&self) -> usize {
-        self.phys
-    }
-
-    /// Get the starting virtual address for the region
-    pub fn virt(&self) -> usize {
-        self.virt
-    }
-}
-
-impl<T> core::ops::Deref for DmaMemorySlice<T> {
-    type Target = [T];
-    fn deref(&self) -> &Self::Target {
-        &self.data
-    }
-}
-
-impl<T> core::ops::DerefMut for DmaMemorySlice<T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.data
     }
 }
 
