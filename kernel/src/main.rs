@@ -9,7 +9,6 @@
 #![feature(abi_x86_interrupt)]
 #![feature(async_fn_traits)]
 #![feature(auto_traits)]
-#![feature(ip_as_octets)]
 #![feature(negative_impls)]
 #![feature(proc_macro_hygiene)]
 #![feature(stmt_expr_attributes)]
@@ -147,7 +146,7 @@ async fn user_binary_test() {
 async fn tftp_test() {
     let udp = {
         loop {
-            let udp = modules::network::get_udp(IpAddr::from_str("11.11.11.11").unwrap(), 69);
+            let udp = modules::network::get_udp(IpAddr::from_str("11.11.11.11").unwrap(), 69).await;
             if let Some(udp) = udp {
                 crate::VGA.print_str("GOT A UDP OBJECT\r\n");
                 break udp;
@@ -155,7 +154,6 @@ async fn tftp_test() {
             executor::AsyncTask::yield_now().await;
         }
     };
-    let mut rp = crate::modules::network::RawEthernetPacket::new_box();
     udp.send_data(&[1, 2, 3, 4]).await;
     crate::VGA.print_str("DONE WITH UDP TEST\r\n");
 }

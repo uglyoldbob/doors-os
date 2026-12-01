@@ -1224,6 +1224,16 @@ pub struct StreamWriter<T> {
     _marker: NotSafeForInterrupts,
 }
 
+impl<T> Clone for StreamWriter<T> {
+    fn clone(&self) -> Self {
+        Self {
+            queue: self.queue.clone(),
+            wakers: self.wakers.clone(),
+            _marker: NotSafeForInterrupts,
+        }
+    }
+}
+
 impl<T> StreamWriter<T> {
     /// Add an element to the stream from an interrupt handler
     pub fn push_interrupt(&self, item: T) -> Result<(), ()> {

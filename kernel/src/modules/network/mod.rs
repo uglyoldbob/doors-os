@@ -1,8 +1,22 @@
 //! Networking code for the kernel
+//!
+//! The adapter drivers hand over raw ethernet frames, and everything above them lives here. A
+//! frame is assembled outermost header first: [UdpLayer] fills in the udp header, [Ip4Layer]
+//! resolves the link address of the destination and fills in the ipv4 header, and
+//! [EthernetLayer] fills in the ethernet header and queues the result for transmission.
+//!
+//! Two rules apply to every frame that leaves this module. The ipv4 header checksum and the udp
+//! checksum are computed in software: the drivers are not asked to insert them, so nothing else
+//! would. The ethernet frame checksum is *not* computed here, because the drivers set the
+//! insert-fcs bit on transmit and would otherwise append a second checksum after this module's
+//! bytes, which the receiver reads as part of the payload.
+//!
+//! The same reasoning applies on the way in. The drivers strip the frame checksum out of received
+//! packets, so a received length never includes it.
 
-use core::{net::IpAddr, str::FromStr};
+use core::net::IpAddr;
 
-use alloc::{borrow::ToOwned, boxed::Box, collections::btree_map::BTreeMap, string::String};
+use alloc::{boxed::Box, collections::btree_map::BTreeMap, string::String};
 use futures::StreamExt;
 
 use crate::{
@@ -13,80 +27,172 @@ use crate::{
 pub mod intel;
 mod loopback;
 
+/// Log a message only when extra kernel logging is enabled.
+///
+/// Every packet passes through the code using this macro, so the per packet traces have to be
+/// optional. Only usable from async functions, and only outside of interrupt context.
+macro_rules! net_print {
+    ($($arg:tt)*) => {
+        if crate::DEBUG_PRINT.load(core::sync::atomic::Ordering::SeqCst) {
+            crate::VGA.print_str_async(&alloc::format!($($arg)*)).await;
+        }
+    };
+}
+
+/// Log a message only when extra kernel logging is enabled, from a synchronous context.
+///
+/// The packet builders are synchronous, so they cannot use [net_print!].
+macro_rules! net_print_sync {
+    ($($arg:tt)*) => {
+        if crate::DEBUG_PRINT.load(core::sync::atomic::Ordering::SeqCst) {
+            crate::VGA.print_str(&alloc::format!($($arg)*));
+        }
+    };
+}
+
+/// The ipv4 address of the interface, as the four octets used on the wire.
+///
+/// There is no address configuration mechanism yet: there is no dhcp client, and the machine
+/// configuration has no address field. This is therefore both the source address of outgoing
+/// packets and the only address arp requests are answered for.
+const MY_IPV4_OCTETS: [u8; 4] = [11, 11, 11, 12];
+
+/// The bytes of ethernet and ipv4 header that precede a udp datagram.
+///
+/// The frame checksum is not counted, because the drivers insert it in hardware.
+const IP_FRAME_HEADER_BYTES: usize = 14 + 20;
+
+/// The largest ethernet frame handed to a driver, not counting the frame checksum.
+///
+/// This is the standard ethernet maximum rather than the size of the packet buffer, because the
+/// transmit rings back a frame with one buffer each and a frame larger than the media maximum
+/// cannot be sent at all. Fragmenting at the ipv4 layer is not implemented, so anything that does
+/// not fit here is dropped.
+const MAX_FRAME_SIZE: usize = 1514;
+
+/// The first source port handed out for outgoing datagrams.
+const FIRST_SOURCE_PORT: u16 = 49152;
+/// The last source port handed out for outgoing datagrams.
+const LAST_SOURCE_PORT: u16 = 65535;
+
+/// The number of arp requests sent for one destination before a packet is dropped.
+const ARP_REQUEST_TRIES: u32 = 3;
+/// How many scheduler yields to wait between arp attempts.
+///
+/// The delay helpers in [crate::modules::timer] panic when no timer supports arbitrary timing,
+/// which is the same reason the device drivers count yields instead.
+const ARP_RETRY_YIELDS: u32 = 5_000;
+
 lazy_static::lazy_static! {
     /// Represents all network adapters for the kernel
-    static ref NETWORK_ADAPTERS: AsyncLocked<BTreeMap<String, IrqStreamWriter<RawEthernetPacket>>> =
+    static ref NETWORK_ADAPTERS: AsyncLocked<BTreeMap<String, RegisteredAdapter>> =
         AsyncLocked::new(BTreeMap::new());
     /// The lookup table to convert ip addresses to mac addresses
-    static ref IP_TO_MAC_TABLE: AsyncLockedArc<BTreeMap<core::net::IpAddr, Option<MacAddress>>> = AsyncLockedArc::new(BTreeMap::new());
+    static ref IP_TO_MAC_TABLE: AsyncLockedArc<BTreeMap<core::net::IpAddr, MacAddress>> = AsyncLockedArc::new(BTreeMap::new());
     /// The list of udp ports expecting data
     static ref UDP_PORTS_INCOMING: AsyncLockedArc<BTreeMap<u16, StreamWriter<UdpPacket>>> = AsyncLockedArc::new(BTreeMap::new());
+    /// The next source port to try in [allocate_source_port].
+    static ref NEXT_SOURCE_PORT: Locked<u16> = Locked::new(FIRST_SOURCE_PORT);
+}
+
+/// A network adapter that has been registered with the stack.
+///
+/// The link address is stored alongside the transmit queue because the adapter itself is consumed
+/// when it starts running, and outgoing frames need both. Every field of an ethernet header except
+/// the source address is filled in from this, and the driver overwrites the source address with
+/// whatever the card reports.
+#[derive(Clone)]
+struct RegisteredAdapter {
+    /// The link address of the card.
+    mac: MacAddress,
+    /// The queue frames are transmitted through.
+    sender: IrqStreamWriter<RawEthernetPacket>,
 }
 
 /// Register a network adapter
 #[cfg_attr(feature = "backtrace", doors_macros::framed)]
-pub async fn register_network_adapter(na: NetworkAdapter) {
-    let mut nal = NETWORK_ADAPTERS.lock().await;
+pub async fn register_network_adapter(mut na: NetworkAdapter) {
+    // The link address has to be read before the adapter is moved into the task that runs it,
+    // because outgoing frames need it and it is not available afterwards.
+    let mac = na.get_mac_address().await;
     //TODO implement an automatic naming scheme
     use alloc::string::ToString;
     let name = "net0".to_string();
     crate::VGA
         .print_str_async(&alloc::format!(
-            "Registering a network adapter for {}\r\n",
-            name
+            "Registering a network adapter for {} at {:?}\r\n",
+            name,
+            mac
         ))
         .await;
     crate::VGA
         .print_str_async("Spawning network code\r\n")
         .await;
     let nas = na.get_sender();
+    // The adapter is published before the tasks are spawned. A sender that is registered but not
+    // yet draining would let a transmit block forever in [EthernetLayer::send_raw_packet].
+    {
+        let mut nal = NETWORK_ADAPTERS.lock().await;
+        nal.insert(name.clone(), RegisteredAdapter { mac, sender: nas });
+    }
     crate::print_locations().await;
-    crate::executor::spawn(async {
-        crate::VGA
-            .print_str_async("Running network1 code\r\n")
-            .await;
-    })
-    .unwrap();
     let r = crate::executor::spawn(async move {
         crate::VGA.print_str_async("Running network code\r\n").await;
-        na.run().await;
+        na.run(mac).await;
     });
     crate::print_locations().await;
     crate::VGA
         .print_str_async(&alloc::format!("RESULT Spawning network code: {:?}\r\n", r))
         .await;
-    nal.insert(name, nas);
 }
 
 /// Grab a network adapter by name
 #[cfg_attr(feature = "backtrace", doors_macros::framed)]
 pub async fn get_network_adapter(s: &str) -> Option<IrqStreamWriter<RawEthernetPacket>> {
     let nal = NETWORK_ADAPTERS.lock().await;
-    if nal.contains_key(s) {
-        Some(nal.get(s).unwrap().to_owned())
-    } else {
-        None
+    nal.get(s).map(|a| a.sender.clone())
+}
+
+/// Pick a source port that nothing else is listening on.
+///
+/// Ports are taken from the dynamic range and handed out round robin, so a layer that is dropped
+/// and recreated does not immediately collide with its own previous binding.
+fn allocate_source_port() -> Option<u16> {
+    let mut next = NEXT_SOURCE_PORT.sync_lock();
+    let ports = UDP_PORTS_INCOMING.sync_lock();
+    for _ in FIRST_SOURCE_PORT..=LAST_SOURCE_PORT {
+        let port = *next;
+        *next = if port == LAST_SOURCE_PORT {
+            FIRST_SOURCE_PORT
+        } else {
+            port + 1
+        };
+        if !ports.contains_key(&port) {
+            return Some(port);
+        }
     }
+    None
 }
 
 /// Get an object for sending and receiving udp traffic
-pub fn get_udp(ip: core::net::IpAddr, dest: u16) -> Option<UdpLayer> {
-    let nal = NETWORK_ADAPTERS.sync_lock();
-    if let Some(a) = nal.first_key_value() {
-        let el = EthernetLayer::new(
-            MacAddress::broadcast(),
-            MacAddress::broadcast(),
-            a.1.clone(),
-        );
-        let ip = Ip4Layer::new(el, ip, IpAddr::from_str("11.11.11.12").unwrap());
-        Some(UdpLayer::new(ip, 12345, dest))
-    } else {
-        None
-    }
+///
+/// Returns [None] when no adapter is registered yet, or when every source port is bound. The
+/// caller is expected to retry, so this is not an error in either case.
+pub async fn get_udp(ip: core::net::IpAddr, dest: u16) -> Option<UdpLayer> {
+    let adapter = {
+        let nal = NETWORK_ADAPTERS.lock().await;
+        nal.first_key_value().map(|(_, a)| a.clone())
+    }?;
+    let source = allocate_source_port()?;
+    // The destination mac address is resolved per packet in [Ip4Layer], so the broadcast address
+    // here is only a placeholder for traffic that never reaches an ipv4 header.
+    let el = EthernetLayer::new(MacAddress::broadcast(), adapter.mac, adapter.sender);
+    let ip = Ip4Layer::new(el, ip, IpAddr::from(MY_IPV4_OCTETS));
+    UdpLayer::new(ip, source, dest)
 }
 
 /// A mac address for an ethernet network adapter
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MacAddress {
     /// The bytes of the mac address
     address: [u8; 6],
@@ -96,6 +202,13 @@ impl MacAddress {
     /// Get the broadcast mac address
     pub fn broadcast() -> Self {
         Self { address: [0xff; 6] }
+    }
+
+    /// True when this is a group address rather than a single station address.
+    ///
+    /// The least significant bit of the first octet is the group bit on ethernet.
+    fn is_group(&self) -> bool {
+        self.address[0] & 1 == 1
     }
 }
 
@@ -179,136 +292,126 @@ pub async fn receive_packets(
         while let Some(packet) = r.next().await {
             if let Ok(ep) = (&packet).try_into() {
                 let ep: RawEthernetFrame = ep;
-                crate::VGA
-                    .print_str_async(&alloc::format!("Received packet: {:02x?}\r\n", ep))
-                    .await;
+                net_print!("Received packet: {:02x?}\r\n", ep);
                 if let Ok(df) = (&ep).try_into() {
                     let df: EthernetFrame = df;
-                    crate::VGA
-                        .print_str_async(&alloc::format!(
-                            "Received packet for: {:02x?}\r\n",
-                            df.header.destination
-                        ))
-                        .await;
+                    // The receiver is programmed to pass broadcast and all multicast, so frames
+                    // for another station's unicast address are still filtered here.
+                    if df.header.destination != mymac && !df.header.destination.is_group() {
+                        net_print!("Received frame for another link address\r\n");
+                        continue;
+                    }
                     match df.contents {
-                        PacketReference::Ipv4(ipv4_packet) => match ipv4_packet.data {
-                            IpPacketData::Udp(d) => {
-                                if let Some(port) =
-                                    UDP_PORTS_INCOMING.sync_lock().get(&d.header.destination)
-                                {
-                                    let d = d.to_owned();
-                                    port.write(d).await;
-                                }
+                        PacketReference::Ipv4(ipv4_packet) => {
+                            if !is_for_us(ipv4_packet.header.destination) {
+                                net_print!("Received ip packet for another address\r\n");
+                                continue;
                             }
-                            _ => {
-                                crate::VGA
-                                    .print_str_async(&alloc::format!(
-                                        "Received unhandled ip packet: {:02x?}\r\n",
-                                        ipv4_packet
-                                    ))
-                                    .await;
-                            }
-                        },
-                        PacketReference::Arp(address_resolution_protocol_packet) => {
-                            crate::VGA
-                                .print_str_async(&alloc::format!(
-                                    "Received arp packet: {:02x?}\r\n",
-                                    address_resolution_protocol_packet
-                                ))
-                                .await;
-                            if address_resolution_protocol_packet.operation == 2 {
-                                crate::VGA.print_str_async("Receive arp reply\r\n").await;
-                                let mut table = IP_TO_MAC_TABLE.sync_lock();
-                                if let Some(ip) =
-                                    address_resolution_protocol_packet.get_sender_protocol_address()
-                                {
-                                    crate::VGA
-                                        .print_str_async(&alloc::format!(
-                                            "Processing arp reply for {}\r\n",
-                                            ip
-                                        ))
-                                        .await;
-                                    if let Some(mac) =
-                                        address_resolution_protocol_packet.get_sender_mac_address()
-                                    {
-                                        crate::VGA
-                                            .print_str_async("Processing arp reply\r\n")
-                                            .await;
-                                        table.insert(ip, Some(mac));
+                            match ipv4_packet.data {
+                                IpPacketData::Udp(d) => {
+                                    if !udp_checksum_valid(&ipv4_packet.header, &d) {
+                                        net_print!("Received udp packet with a bad checksum\r\n");
+                                        continue;
+                                    }
+                                    // The writer is copied out of the table rather than used
+                                    // through it. [AsyncLocked::sync_lock] spins rather than
+                                    // yielding, so holding it across the write below would wedge
+                                    // every other user of the table if the write suspended on a
+                                    // full queue.
+                                    let port = UDP_PORTS_INCOMING
+                                        .sync_lock()
+                                        .get(&d.header.destination)
+                                        .cloned();
+                                    match port {
+                                        Some(port) => {
+                                            let d = d.to_owned();
+                                            port.write(d).await;
+                                        }
+                                        None => net_print!(
+                                            "Received udp packet for port {} with no listener\r\n",
+                                            d.header.destination
+                                        ),
                                     }
                                 }
-                            } else if address_resolution_protocol_packet.operation == 1 {
-                                doors_macros::todo_item!("Populate the actual ip address");
-                                let myip = [11, 11, 11, 12];
-                                if address_resolution_protocol_packet.target_protocol_address
-                                    == myip
-                                {
-                                    let p = EthernetFrame {
-                                        header: EthernetFrameHeader {
-                                            destination: df.header.source,
-                                            source: MacAddress::default(),
-                                            vlan: None,
-                                            ethertype: 2054,
-                                        },
-                                        contents: PacketReference::Arp(
-                                            AddressResolutionProtocolPacket {
-                                                htype: address_resolution_protocol_packet.htype,
-                                                ptype: address_resolution_protocol_packet.ptype,
-                                                address_length: address_resolution_protocol_packet
-                                                    .address_length,
-                                                protocol_length: address_resolution_protocol_packet
-                                                    .protocol_length,
-                                                operation: 2,
-                                                sender_hardware_address: &mymac.address,
-                                                sender_protocol_address: &myip,
-                                                target_hardware_address:
-                                                    address_resolution_protocol_packet
-                                                        .sender_hardware_address,
-                                                target_protocol_address:
-                                                    address_resolution_protocol_packet
-                                                        .sender_protocol_address,
-                                            },
-                                        ),
-                                    };
-                                    todo!("Send the arp response");
+                                _ => {
+                                    net_print!(
+                                        "Received unhandled ip packet: {:02x?}\r\n",
+                                        ipv4_packet.header
+                                    );
                                 }
                             }
                         }
-                        PacketReference::Unknown(stuff) => {
-                            crate::VGA
-                                .print_str_async(&alloc::format!(
-                                    "Received unknown packet: {:02x?}\r\n",
-                                    df
-                                ))
-                                .await;
+                        PacketReference::Arp(arp) => {
+                            net_print!("Received arp packet: {:02x?}\r\n", arp);
+                            if arp.operation == 2 {
+                                if let Some(ip) = arp.get_sender_protocol_address() {
+                                    if let Some(mac) = arp.get_sender_mac_address() {
+                                        net_print!("Recorded {} at {:?}\r\n", ip, mac);
+                                        IP_TO_MAC_TABLE.sync_lock().insert(ip, mac);
+                                    }
+                                }
+                            } else if arp.operation == 1
+                                && arp.address_length == 6
+                                && arp.protocol_length == 4
+                                && arp.target_protocol_address == &MY_IPV4_OCTETS[..]
+                            {
+                                // The address lengths are checked because the reply copies them
+                                // around, and a request claiming a hardware address of an absurd
+                                // size must not be able to write past the frame buffer.
+                                let my_ip = MY_IPV4_OCTETS;
+                                let reply = AddressResolutionProtocolPacket {
+                                    htype: arp.htype,
+                                    ptype: arp.ptype,
+                                    address_length: 6,
+                                    protocol_length: 4,
+                                    operation: 2,
+                                    sender_hardware_address: &mymac.address,
+                                    sender_protocol_address: &my_ip,
+                                    target_hardware_address: arp.sender_hardware_address,
+                                    target_protocol_address: arp.sender_protocol_address,
+                                };
+                                // Unlike a request, which is broadcast, a reply goes to the station
+                                // that asked for it.
+                                let layer = EthernetLayer::new(df.header.source, mymac, s.clone());
+                                let mut rp = RawEthernetPacket::new_box();
+                                reply.send_raw_packet(&layer, &mut rp).await;
+                            }
+                        }
+                        PacketReference::Unknown(_) => {
+                            net_print!("Received unknown packet: {:02x?}\r\n", df);
                         }
                     }
                 }
-                crate::VGA.print_str("Done processing packet\r\n");
+                net_print!("Done processing packet\r\n");
             } else {
-                crate::VGA.print_str("Received invalid ethernet frame\r\n");
+                net_print!("Received invalid ethernet frame\r\n");
             }
         }
         crate::executor::AsyncTask::yield_now().await;
     }
 }
 
+/// True when an ipv4 destination address in host order is one this interface listens on.
+fn is_for_us(destination: u32) -> bool {
+    u32::from_be_bytes(MY_IPV4_OCTETS) == destination
+        // Limited broadcast.
+        || destination == u32::MAX
+        // 224.0.0.0/4, which the receiver is configured to accept.
+        || destination >> 28 == 0xe
+}
+
 impl NetworkAdapter {
     /// Process network packets received
     #[cfg_attr(feature = "backtrace", doors_macros::framed)]
-    pub async fn run(mut self) {
+    pub async fn run(self, mymac: MacAddress) {
         crate::VGA
             .print_str_async("Starting packet stuff for network interface\r\n")
             .await;
-        let mymac = self.get_mac_address().await;
-        crate::VGA.print_str_async("packet2\r\n").await;
         let r = self.get_receiver();
-        crate::VGA.print_str_async("packet3\r\n").await;
         if let Some(r) = r {
             let s = self.get_sender();
             crate::executor::spawn(receive_packets(mymac, r, s)).unwrap();
         }
-        crate::VGA.print_str_async("packet5\r\n").await;
         crate::executor::spawn(self.send_pending_packets()).unwrap();
         crate::VGA
             .print_str_async("Started packet stuff for network interface\r\n")
@@ -350,6 +453,110 @@ impl EthernetFrameHeader {
     }
 }
 
+/// Add the 16 bit big endian words of `data` to a one's complement checksum accumulator.
+///
+/// A trailing odd byte is padded with a zero byte, as required by RFC 1071.
+fn checksum_add(data: &[u8], sum: &mut u32) {
+    let mut words = data.chunks_exact(2);
+    for word in words.by_ref() {
+        *sum += u16::from_be_bytes([word[0], word[1]]) as u32;
+    }
+    if let Some(last) = words.remainder().first() {
+        *sum += (*last as u32) << 8;
+    }
+}
+
+/// Fold an accumulator built by [checksum_add] into a one's complement checksum.
+fn checksum_finish(mut sum: u32) -> u16 {
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// The checksum of an ipv4 header, including its own checksum field.
+///
+/// A header whose checksum is correct sums to zero, which is what makes this usable both to
+/// compute a checksum (with the field left zero) and to verify one.
+fn ipv4_header_checksum(header: &[u8]) -> u16 {
+    let mut sum = 0;
+    checksum_add(header, &mut sum);
+    checksum_finish(sum)
+}
+
+/// Compute the udp checksum of the datagram that is already inside `rp`.
+///
+/// `udp_start` is the offset of the udp header, and `src` and `dst` are the addresses of the ipv4
+/// header carrying it. The checksum field of the datagram must be zero when this is called, so the
+/// caller writes the header first and patches the result in afterwards.
+///
+/// A computed checksum of zero means "no checksum" on ipv4, so it is sent as `0xffff` instead.
+fn udp_checksum(rp: &RawEthernetPacket, udp_start: usize, src: IpAddr, dst: IpAddr) -> u16 {
+    let datagram = match rp.data.get(udp_start..rp.length) {
+        Some(d) => d,
+        None => return 0,
+    };
+    // The pseudo header makes a datagram delivered to the wrong address fail its checksum, so the
+    // addresses come from the ip header rather than from the datagram itself.
+    let (src, dst) = match (v4_octets(src), v4_octets(dst)) {
+        (Some(src), Some(dst)) => (src, dst),
+        // There is no ipv6 header builder, so nothing that reaches here can be carrying a datagram
+        // over ipv6. Leaving the checksum unset is the only option, and ipv6 would require it.
+        _ => return 0,
+    };
+    let mut sum = 0;
+    udp_pseudo_header_add(src, dst, datagram.len(), &mut sum);
+    checksum_add(datagram, &mut sum);
+    let checksum = checksum_finish(sum);
+    if checksum == 0 {
+        0xffff
+    } else {
+        checksum
+    }
+}
+
+/// Add the pseudo header that a udp checksum covers to an accumulator.
+///
+/// This is the source address, the destination address, a zero byte, the udp protocol number, and
+/// the length of the udp header and payload together.
+fn udp_pseudo_header_add(src: [u8; 4], dst: [u8; 4], length: usize, sum: &mut u32) {
+    checksum_add(&src, sum);
+    checksum_add(&dst, sum);
+    checksum_add(&[0, 17], sum);
+    checksum_add(&(length as u16).to_be_bytes(), sum);
+}
+
+/// True when a received datagram's checksum covers it and its pseudo header.
+///
+/// A checksum field of zero means the sender did not compute one, which is permitted on ipv4.
+fn udp_checksum_valid(ip: &Ipv4PacketHeader, d: &UdpPacketReference) -> bool {
+    if d.header.checksum == 0 {
+        return true;
+    }
+    let mut sum = 0;
+    udp_pseudo_header_add(
+        ip.source.to_be_bytes(),
+        ip.destination.to_be_bytes(),
+        d.header.length as usize,
+        &mut sum,
+    );
+    checksum_add(&d.header.to_bytes(), &mut sum);
+    checksum_add(d.data, &mut sum);
+    // A datagram whose checksum is correct sums to zero.
+    checksum_finish(sum) == 0
+}
+
+/// The four byte form of an ipv4 address, or [None] if it is not one.
+///
+/// There is no ipv6 header builder in this module, and an ipv6 address has no first four octets
+/// that mean anything as an ipv4 address, so the failure is reported instead of inventing one.
+fn v4_octets(value: IpAddr) -> Option<[u8; 4]> {
+    match value {
+        IpAddr::V4(v4) => Some(v4.octets()),
+        IpAddr::V6(_) => None,
+    }
+}
+
 /// A udp packet header
 #[derive(Debug, Default)]
 pub struct UdpPacketHeader {
@@ -372,6 +579,23 @@ pub struct UdpPacket {
     data: Box<[u8]>,
 }
 
+impl UdpPacket {
+    /// The port the datagram was sent from.
+    pub fn source_port(&self) -> u16 {
+        self.header.source
+    }
+
+    /// The port the datagram arrived on.
+    pub fn destination_port(&self) -> u16 {
+        self.header.destination
+    }
+
+    /// The payload of the datagram.
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+}
+
 /// A udp packet
 #[derive(Debug)]
 pub struct UdpPacketReference<'a> {
@@ -382,26 +606,31 @@ pub struct UdpPacketReference<'a> {
 }
 
 impl UdpPacketHeader {
-    /// Send some data in an ethernet packet
+    /// The eight header bytes in the order they appear on the wire.
+    fn to_bytes(&self) -> [u8; 8] {
+        let mut b = [0; 8];
+        b[0..2].copy_from_slice(&self.source.to_be_bytes());
+        b[2..4].copy_from_slice(&self.destination.to_be_bytes());
+        b[4..6].copy_from_slice(&self.length.to_be_bytes());
+        b[6..8].copy_from_slice(&self.checksum.to_be_bytes());
+        b
+    }
+
+    /// Add the header to the given packet
     pub fn make_raw_packet(&self, rp: &mut RawEthernetPacket) {
-        crate::VGA.print_str(&alloc::format!("ADDING UDP HEADER: {:?}\r\n", self));
-        rp.data[rp.length..rp.length + 2].copy_from_slice(&self.source.to_be_bytes());
-        rp.length += 2;
-        rp.data[rp.length..rp.length + 2].copy_from_slice(&self.destination.to_be_bytes());
-        rp.length += 2;
-        rp.data[rp.length..rp.length + 2].copy_from_slice(&self.length.to_be_bytes());
-        rp.length += 2;
-        rp.data[rp.length..rp.length + 2].copy_from_slice(&self.checksum.to_be_bytes());
-        rp.length += 2;
+        net_print_sync!("ADDING UDP HEADER: {:?}\r\n", self);
+        let _ = rp.push_data(&self.source.to_be_bytes());
+        let _ = rp.push_data(&self.destination.to_be_bytes());
+        let _ = rp.push_data(&self.length.to_be_bytes());
+        let _ = rp.push_data(&self.checksum.to_be_bytes());
     }
 }
 
 impl<'a> UdpPacketReference<'a> {
-    /// Send some data in an ethernet packet
+    /// Add the header and payload to the given packet
     pub fn make_raw_packet(&self, rp: &mut RawEthernetPacket) {
         self.header.make_raw_packet(rp);
-        rp.data[rp.length..rp.length + self.data.len()].copy_from_slice(&self.data);
-        rp.length += self.data.len();
+        let _ = rp.push_data(self.data);
     }
 
     /// Convert to an owned packet
@@ -413,14 +642,25 @@ impl<'a> UdpPacketReference<'a> {
     }
 }
 
+/// Read a big endian `u16` at an offset.
+///
+/// Packets arrive from outside the kernel, so every field is read through this rather than by
+/// indexing, which would panic on a truncated packet instead of reporting it.
+fn be16(value: &[u8], at: usize) -> Result<u16, ()> {
+    Ok(u16::from_be_bytes([
+        *value.get(at).ok_or(())?,
+        *value.get(at + 1).ok_or(())?,
+    ]))
+}
+
 impl TryFrom<&[u8]> for UdpPacketHeader {
     type Error = ();
     fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
         Ok(Self {
-            source: u16::from_be_bytes([value[0], value[1]]),
-            destination: u16::from_be_bytes([value[2], value[3]]),
-            length: u16::from_be_bytes([value[4], value[5]]),
-            checksum: u16::from_be_bytes([value[6], value[7]]),
+            source: be16(value, 0)?,
+            destination: be16(value, 2)?,
+            length: be16(value, 4)?,
+            checksum: be16(value, 6)?,
         })
     }
 }
@@ -428,9 +668,17 @@ impl TryFrom<&[u8]> for UdpPacketHeader {
 impl<'a> TryFrom<&'a [u8]> for UdpPacketReference<'a> {
     type Error = ();
     fn try_from(value: &'a [u8]) -> Result<Self, Self::Error> {
+        let header = UdpPacketHeader::try_from(value)?;
+        // The length field covers the udp header and the payload together. A datagram that claims
+        // to be shorter than its own header, or longer than what actually arrived, is not usable,
+        // and trusting either bound would hand back a payload of the wrong size.
+        let length = header.length as usize;
+        if length < 8 || length > value.len() {
+            return Err(());
+        }
         Ok(Self {
-            header: UdpPacketHeader::try_from(value)?,
-            data: value.get(8..).ok_or(())?,
+            header,
+            data: value.get(8..length).ok_or(())?,
         })
     }
 }
@@ -552,7 +800,10 @@ pub struct Ipv4PacketHeader {
 }
 
 impl Ipv4PacketHeader {
-    /// Put the header into the given chunk of data
+    /// Put the fixed twenty bytes of the header into the given chunk of data.
+    ///
+    /// The buffer must be at least twenty bytes. The checksum field is left zero, because it is
+    /// only known once the options have been placed.
     pub fn construct_header_without_checksum(&self, d: &mut [u8]) {
         d[0] = (self.version << 4) | (self.header_size & 0xF);
         d[1] = (self.dscp << 2) | (self.ecn & 0x3);
@@ -562,46 +813,65 @@ impl Ipv4PacketHeader {
         d[6..=7].copy_from_slice(&b.to_be_bytes());
         d[8] = self.ttl;
         d[9] = self.protocol;
+        d[10..=11].copy_from_slice(&0u16.to_be_bytes());
+        d[12..=15].copy_from_slice(&self.source.to_be_bytes());
+        d[16..=19].copy_from_slice(&self.destination.to_be_bytes());
     }
 
     /// Add the header to the given packet
-    pub fn add_to_packet(&mut self, rp: &mut RawEthernetPacket) {
-        self.checksum = 0;
-        let mut header = [0; 12];
+    ///
+    /// The checksum covers the whole header, including the source and destination addresses, which
+    /// is why the header is assembled in one buffer before it is copied into the packet.
+    pub fn add_to_packet(&mut self, rp: &mut RawEthernetPacket) -> Result<(), ()> {
+        // The header length is four bits wide, and the fixed part is five words.
+        self.header_size = self.header_size.clamp(5, 15);
+        let header_len = self.header_size as usize * 4;
+        let mut header = [0u8; 60];
         self.construct_header_without_checksum(&mut header);
-        for b in &header {
-            self.checksum = self.checksum.wrapping_add(*b as u16);
+        for (i, option) in self
+            .options
+            .iter()
+            .take(self.header_size as usize - 5)
+            .enumerate()
+        {
+            header[20 + i * 4..24 + i * 4].copy_from_slice(&option.to_be_bytes());
         }
-        self.checksum ^= 0xffff;
+        self.checksum = ipv4_header_checksum(&header[..header_len]);
         header[10..=11].copy_from_slice(&self.checksum.to_be_bytes());
-        rp.data[rp.length..rp.length + 12].copy_from_slice(&header);
-        rp.length += 12;
-        rp.data[rp.length..rp.length + 4].copy_from_slice(&self.source.to_be_bytes());
-        rp.length += 4;
-        rp.data[rp.length..rp.length + 4].copy_from_slice(&self.destination.to_be_bytes());
-        rp.length += 4;
-        for a in self.options.iter().take(self.header_size as usize - 5) {
-            for a in a.to_be_bytes() {
-                rp.data[rp.length] = a;
-                rp.length += 1;
-            }
-        }
+        rp.push_data(&header[..header_len])
     }
 }
 
 impl TryFrom<&[u8]> for Ipv4PacketHeader {
     type Error = ();
     fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
-        let header_size = value.get(0).ok_or(())? & 0xf;
+        let first = *value.get(0).ok_or(())?;
+        let version = first >> 4;
+        let header_size = first & 0xf;
+        if version != 4 {
+            return Err(());
+        }
+        // Fewer than five words cannot hold a header, and the field is only four bits wide.
+        if !(5..=15).contains(&header_size) {
+            return Err(());
+        }
         let mut options: [u32; 10] = [0; 10];
         if header_size > 5 {
-            for (i, c) in value.get(20..).ok_or(())?.chunks_exact(4).enumerate() {
+            // take() bounds the index into the fixed size array. Without it a header claiming
+            // fifteen words on a buffer that long would write past the end of options.
+            for (i, c) in value
+                .get(20..)
+                .ok_or(())?
+                .chunks_exact(4)
+                .enumerate()
+                .take(header_size as usize - 5)
+            {
                 let u: u32 = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
                 options[i] = u;
             }
         }
         Ok(Self {
-            version: value.get(0).ok_or(())? >> 4,
+            version,
             header_size,
             dscp: value.get(1).ok_or(())? >> 2,
             ecn: value.get(1).ok_or(())? & 3,
@@ -645,16 +915,25 @@ impl<'a> TryFrom<&'a [u8]> for Ipv4Packet<'a> {
     type Error = ();
     fn try_from(value: &'a [u8]) -> Result<Self, Self::Error> {
         let header = Ipv4PacketHeader::try_from(value)?;
-        let data_start = (4 * header.header_size as u16) as usize;
-        let data_length = header.total_length as usize - data_start;
+        let data_start = header.header_size as usize * 4;
+        // Both the header length and the total length come from the packet, so neither may be
+        // subtracted from the other blindly, and the result is checked against what arrived.
+        let data_length = (header.total_length as usize)
+            .checked_sub(data_start)
+            .ok_or(())?;
         let raw_data = value.get(data_start..data_start + data_length).ok_or(())?;
+        // The device is not asked to verify checksums on receive, so the header is checked here.
+        // A header carrying a correct checksum sums to zero.
+        if ipv4_header_checksum(value.get(..data_start).ok_or(())?) != 0 {
+            return Err(());
+        }
         let data = match header.protocol {
             1 => IpPacketData::Icmp(raw_data),
             2 => IpPacketData::Igmp(raw_data),
             6 => {
                 let p = raw_data.try_into();
                 if p.is_err() {
-                    crate::VGA.print_str("Failed to decode tcp packet\r\n");
+                    net_print_sync!("Failed to decode tcp packet\r\n");
                 }
                 IpPacketData::Tcp(p?)
             }
@@ -694,44 +973,34 @@ pub struct AddressResolutionProtocolPacket<'a> {
 impl<'a> AddressResolutionProtocolPacket<'a> {
     /// Get the ip address in ip format
     pub fn get_sender_protocol_address(&self) -> Option<core::net::IpAddr> {
-        crate::VGA.print_str(&alloc::format!(
-            "Processing arp reply for type {:x} {:x?}\r\n",
-            self.ptype,
-            self.sender_protocol_address
-        ));
-        if self.ptype == 0x0800 {
-            let ip = [
-                self.sender_protocol_address[0],
-                self.sender_protocol_address[1],
-                self.sender_protocol_address[2],
-                self.sender_protocol_address[3],
-            ];
-            let a = core::net::IpAddr::from(ip);
-            crate::VGA.print_str(&alloc::format!("Processing arp reply with {:?}\r\n", a));
-            Some(a)
-        } else {
-            None
+        if self.ptype != 0x0800 {
+            return None;
         }
+        // The address length comes from the packet, so it is not assumed to be long enough.
+        let octets: [u8; 4] = self.sender_protocol_address.get(..4)?.try_into().ok()?;
+        Some(core::net::IpAddr::from(octets))
     }
 
     /// Get the ethernet mac address of the sender
     pub fn get_sender_mac_address(&self) -> Option<MacAddress> {
-        if self.htype == 1 {
-            let mut address = [0; 6];
-            address.copy_from_slice(&self.sender_hardware_address[0..6]);
-            Some(MacAddress { address })
-        } else {
-            None
+        if self.htype != 1 {
+            return None;
         }
+        let mut address = [0; 6];
+        address.copy_from_slice(self.sender_hardware_address.get(..6)?);
+        Some(MacAddress { address })
     }
 
     /// Build the packet ontop of an ethernet layer
+    ///
+    /// The frame goes to the destination address of `layer`, which is the broadcast address for a
+    /// request and the address of the station that asked for a reply.
     pub async fn send_raw_packet(&self, layer: &EthernetLayer, rp: &mut RawEthernetPacket) {
         layer
             .send_raw_packet(
                 0x0806,
                 rp,
-                |h| {},
+                |_h| {},
                 |rp| {
                     self.build_packet(rp);
                 },
@@ -741,54 +1010,45 @@ impl<'a> AddressResolutionProtocolPacket<'a> {
 
     /// construct a packet in the specified raw packet
     fn build_packet(&self, rp: &mut RawEthernetPacket) {
-        (&mut rp.data[rp.length..rp.length + 2]).copy_from_slice(&self.htype.to_be_bytes());
-        rp.length += 2;
-        (&mut rp.data[rp.length..rp.length + 2]).copy_from_slice(&self.ptype.to_be_bytes());
-        rp.length += 2;
-        rp.data[rp.length] = self.address_length;
-        rp.length += 1;
-        rp.data[rp.length] = self.protocol_length;
-        rp.length += 1;
-        (&mut rp.data[rp.length..rp.length + 2]).copy_from_slice(&self.operation.to_be_bytes());
-        rp.length += 2;
-        (&mut rp.data[rp.length..rp.length + self.address_length as usize])
-            .copy_from_slice(&self.sender_hardware_address);
-        rp.length += self.address_length as usize;
-        (&mut rp.data[rp.length..rp.length + self.protocol_length as usize])
-            .copy_from_slice(&self.sender_protocol_address);
-        rp.length += self.protocol_length as usize;
-        (&mut rp.data[rp.length..rp.length + self.address_length as usize])
-            .copy_from_slice(&self.target_hardware_address);
-        rp.length += self.address_length as usize;
-        (&mut rp.data[rp.length..rp.length + self.protocol_length as usize])
-            .copy_from_slice(&self.target_protocol_address);
-        rp.length += self.protocol_length as usize;
+        // Every field goes through push_data, which reports a packet that does not fit instead of
+        // indexing past the end of the buffer on an address length read off the wire.
+        let _ = rp.push_data(&self.htype.to_be_bytes());
+        let _ = rp.push_data(&self.ptype.to_be_bytes());
+        let _ = rp.push_data(&[self.address_length, self.protocol_length]);
+        let _ = rp.push_data(&self.operation.to_be_bytes());
+        let _ = rp.push_data(self.sender_hardware_address);
+        let _ = rp.push_data(self.sender_protocol_address);
+        let _ = rp.push_data(self.target_hardware_address);
+        let _ = rp.push_data(self.target_protocol_address);
     }
 }
 
-impl<'a> From<&'a [u8]> for AddressResolutionProtocolPacket<'a> {
-    fn from(value: &'a [u8]) -> Self {
-        let hlength = value[4] as usize;
-        let plength = value[5] as usize;
+impl<'a> TryFrom<&'a [u8]> for AddressResolutionProtocolPacket<'a> {
+    type Error = ();
+    fn try_from(value: &'a [u8]) -> Result<Self, Self::Error> {
+        let hlength = *value.get(4).ok_or(())? as usize;
+        let plength = *value.get(5).ok_or(())? as usize;
         let mut offset = 8;
-        let sha = &value[offset..offset + hlength];
+        // The two length fields are read from the packet, so each address has to be checked to be
+        // present rather than sliced out blindly.
+        let sha = value.get(offset..offset + hlength).ok_or(())?;
         offset += hlength;
-        let spa = &value[offset..offset + plength];
+        let spa = value.get(offset..offset + plength).ok_or(())?;
         offset += plength;
-        let tha = &value[offset..offset + hlength];
+        let tha = value.get(offset..offset + hlength).ok_or(())?;
         offset += hlength;
-        let tpa = &value[offset..offset + plength];
-        Self {
-            htype: u16::from_be_bytes([value[0], value[1]]),
-            ptype: u16::from_be_bytes([value[2], value[3]]),
+        let tpa = value.get(offset..offset + plength).ok_or(())?;
+        Ok(Self {
+            htype: be16(value, 0)?,
+            ptype: be16(value, 2)?,
             address_length: hlength as u8,
             protocol_length: plength as u8,
-            operation: u16::from_be_bytes([value[6], value[7]]),
+            operation: be16(value, 6)?,
             sender_hardware_address: sha,
             sender_protocol_address: spa,
             target_hardware_address: tha,
             target_protocol_address: tpa,
-        }
+        })
     }
 }
 
@@ -818,19 +1078,17 @@ pub struct EthernetFrame<'a> {
 pub struct RawEthernetFrame<'a> {
     /// The header
     header: EthernetFrameHeader,
-    /// The actual packet data
-    data: Option<&'a [u8]>,
-    /// The crc of the packet
-    crc: u32,
+    /// The actual packet data.
+    ///
+    /// There is no frame checksum here: the device is programmed to strip it, so the payload runs
+    /// to the end of the reported length.
+    data: &'a [u8],
 }
 
 impl<'a> TryFrom<&'a RawEthernetFrame<'a>> for EthernetFrame<'a> {
     type Error = ();
     fn try_from(value: &'a RawEthernetFrame<'a>) -> Result<Self, Self::Error> {
-        if value.data.is_none() {
-            return Err(());
-        }
-        let data = value.data.unwrap();
+        let data = value.data;
         Ok(match value.header.ethertype {
             0x0800 => Self {
                 header: value.header.clone(),
@@ -838,7 +1096,7 @@ impl<'a> TryFrom<&'a RawEthernetFrame<'a>> for EthernetFrame<'a> {
             },
             0x0806 => Self {
                 header: value.header.clone(),
-                contents: PacketReference::Arp(data.into()),
+                contents: PacketReference::Arp(data.try_into()?),
             },
             _ => Self {
                 header: value.header.clone(),
@@ -859,10 +1117,19 @@ pub struct RawEthernetPacket {
 
 impl RawEthernetPacket {
     /// Push some data to the packet
-    pub fn push_data(&mut self, d: &[u8]) {
-        let len = d.len();
-        self.data[self.length..self.length + len].copy_from_slice(d);
-        self.length += len;
+    ///
+    /// Fails without writing anything when the packet buffer is full, so that a caller that reports
+    /// the failure is not left looking at a frame that is partly built. The size of a frame is
+    /// derived from lengths that originate outside the kernel, so running out of room is reported
+    /// rather than being allowed to index past the end of the buffer.
+    pub fn push_data(&mut self, d: &[u8]) -> Result<(), ()> {
+        let end = self.length.checked_add(d.len()).ok_or(())?;
+        if end > MAX_RX_PACKET_SIZE {
+            return Err(());
+        }
+        self.data[self.length..end].copy_from_slice(d);
+        self.length = end;
+        Ok(())
     }
 }
 
@@ -870,6 +1137,12 @@ impl<'a> TryFrom<&'a RawEthernetPacket> for RawEthernetFrame<'a> {
     type Error = ();
     fn try_from(value: &'a RawEthernetPacket) -> Result<Self, Self::Error> {
         doors_macros::todo_item!("Process 802.1q information present in frame");
+        // The device strips the frame checksum before it reports a length, so only the ethernet
+        // header has to be subtracted. Assuming the checksum is still present makes every payload
+        // four bytes shorter than it is, which then fails to decode.
+        if value.length < 14 {
+            return Err(());
+        }
         let d = value.data.get(0..6).ok_or(())?;
         let s = value.data.get(6..12).ok_or(())?;
         let header = EthernetFrameHeader {
@@ -881,19 +1154,8 @@ impl<'a> TryFrom<&'a RawEthernetPacket> for RawEthernetFrame<'a> {
                 *value.data.get(13).ok_or(())?,
             ]),
         };
-        let l = value.length - 18;
-        let dat = value.data.get(14..(14 + l)).ok_or(())?;
-        let crc = u32::from_be_bytes([
-            *value.data.get(14 + l).ok_or(())?,
-            *value.data.get(15 + l).ok_or(())?,
-            *value.data.get(16 + l).ok_or(())?,
-            *value.data.get(17 + l).ok_or(())?,
-        ]);
-        Ok(Self {
-            header,
-            data: Some(dat),
-            crc,
-        })
+        let dat = value.data.get(14..value.length).ok_or(())?;
+        Ok(Self { header, data: dat })
     }
 }
 
@@ -909,10 +1171,17 @@ impl core::fmt::Debug for RawEthernetPacket {
 
 impl RawEthernetPacket {
     /// Construct a new boxed empty packet, without allocating any memory on the stack
+    ///
+    /// The buffer is zeroed rather than left uninitialised, because a packet is copied by value on
+    /// its way to the driver, and copying the unused tail of an uninitialised array is not
+    /// something the compiler is allowed to be shown.
     pub fn new_box() -> alloc::boxed::Box<Self> {
         unsafe {
             let layout = alloc::alloc::Layout::new::<Self>();
-            let ptr = alloc::alloc::alloc(layout) as *mut Self;
+            let ptr = alloc::alloc::alloc_zeroed(layout) as *mut Self;
+            if ptr.is_null() {
+                alloc::alloc::handle_alloc_error(layout);
+            }
             (*ptr).length = 0;
             alloc::boxed::Box::from_raw(ptr)
         }
@@ -939,44 +1208,52 @@ pub struct UdpLayer {
 
 impl UdpLayer {
     /// Construct a new layer for sending packets
-    pub fn new(ipv4: Ip4Layer, source: u16, destin: u16) -> Self {
+    ///
+    /// Returns [None] when `source` is already bound. Silently sharing a port would deliver this
+    /// layer's traffic to whoever bound it first, and leave the reader handed back here attached to
+    /// a queue nothing writes to.
+    pub fn new(ipv4: Ip4Layer, source: u16, destin: u16) -> Option<Self> {
         let c = new_stream(5, 1);
         let mut u = UDP_PORTS_INCOMING.sync_lock();
-        if !u.contains_key(&source) {
-            u.insert(source, c.1);
+        if u.contains_key(&source) {
+            return None;
         }
-        Self {
+        u.insert(source, c.1);
+        Some(Self {
             ipv4,
             source,
             destin,
             recv: c.0,
-        }
+        })
+    }
+
+    /// The datagrams sent to this layer's source port.
+    pub fn read_stream(&self) -> &StreamReader<UdpPacket> {
+        &self.recv
     }
 
     /// Send the specified data in a udp packet
     pub async fn send_data(&self, d: &[u8]) {
-        let mut header = UdpPacketHeader::default();
+        let Ok(length) = u16::try_from(d.len()) else {
+            net_print!("Dropping udp payload too long to record: {}\r\n", d.len());
+            return;
+        };
         let mut rp = RawEthernetPacket::new_box();
-        let len = d.len() as u16;
-        header.source = self.source;
-        header.destination = self.destin;
-        header.length = len + 8;
-        self.ipv4
-            .send_raw_packet(
-                |ipv4| {
-                    ipv4.protocol = 17;
-                    len + 8
-                },
-                |rp| {
-                    header.make_raw_packet(rp);
-                    rp.push_data(d);
-                },
-                &mut rp,
-            )
-            .await;
+        self.send_raw_packet(
+            &mut rp,
+            |_| length,
+            |rp| {
+                let _ = rp.push_data(d);
+            },
+        )
+        .await;
     }
 
     /// Send some data in an ethernet packet
+    ///
+    /// `f` fills in the udp header and returns the number of payload bytes that `g` will append.
+    /// That length is used both for the checksum and for the room check, so `g` must not append
+    /// more than `f` reports.
     pub async fn send_raw_packet<
         F: FnMut(&mut UdpPacketHeader) -> u16,
         G: FnMut(&mut RawEthernetPacket),
@@ -988,35 +1265,101 @@ impl UdpLayer {
     ) {
         let mut header = UdpPacketHeader::default();
         let len = f(&mut header);
+        // The udp length field covers the header and the payload together.
+        let Some(datagram_len) = len.checked_add(8) else {
+            net_print!("Dropping udp datagram with a length too large to encode\r\n");
+            return;
+        };
+        if usize::from(datagram_len) + IP_FRAME_HEADER_BYTES > MAX_FRAME_SIZE {
+            net_print!(
+                "Dropping udp datagram too large for one frame: {}\r\n",
+                datagram_len
+            );
+            return;
+        }
         header.source = self.source;
         header.destination = self.destin;
-        header.length = len + 8;
+        header.length = datagram_len;
+        header.checksum = 0;
         self.ipv4
             .send_raw_packet(
                 |ipv4| {
                     ipv4.protocol = 17;
-                    len + 8
+                    datagram_len
                 },
                 |rp| {
-                    crate::VGA.print_str(&alloc::format!(
-                        "PACKET IS CURRENT1 {} bytes\r\n",
-                        rp.length
-                    ));
+                    // The checksum covers the payload, which is not in the packet yet, so the
+                    // header is written with a zero checksum field and patched once `g` has run.
+                    let udp_start = rp.length;
                     header.make_raw_packet(rp);
-                    crate::VGA.print_str(&alloc::format!(
-                        "PACKET IS CURRENT2 {} bytes\r\n",
-                        rp.length
-                    ));
                     g(rp);
-                    crate::VGA.print_str(&alloc::format!(
-                        "PACKET IS CURRENT3 {} bytes\r\n",
-                        rp.length
-                    ));
+                    let checksum = udp_checksum(rp, udp_start, self.ipv4.src, self.ipv4.dest);
+                    if let Some(slot) = rp.data.get_mut(udp_start + 6..udp_start + 8) {
+                        slot.copy_from_slice(&checksum.to_be_bytes());
+                    }
                 },
                 rp,
             )
             .await;
     }
+}
+
+impl Drop for UdpLayer {
+    fn drop(&mut self) {
+        // Unbinding the port is what allows it to be handed out again, both here and by
+        // [allocate_source_port].
+        UDP_PORTS_INCOMING.sync_lock().remove(&self.source);
+    }
+}
+
+/// The number used in an ipv4 header for an address, or [None] if it is not an ipv4 address.
+fn header_address(value: IpAddr) -> Option<u32> {
+    Some(u32::from_be_bytes(v4_octets(value)?))
+}
+
+/// Find the link address of the destination of an ip layer, asking for it with arp if needed.
+///
+/// Returns [None] if the address cannot be resolved within [ARP_REQUEST_TRIES] requests, so that
+/// the caller drops the packet instead of waiting forever for a reply that is not coming.
+async fn resolve_mac_address(ip: &Ip4Layer) -> Option<MacAddress> {
+    // The request below advertises four byte protocol addresses, which an ipv6 address does not
+    // fit into.
+    let (src_octets, dest_octets) = match (v4_octets(ip.src), v4_octets(ip.dest)) {
+        (Some(src), Some(dest)) => (src, dest),
+        _ => return None,
+    };
+    // A request is broadcast, so it cannot go out over the ip layer's own ethernet layer, whose
+    // destination is the very address being resolved. Its source has to be this station's real
+    // address rather than a broadcast address, because the peer records the pair in its own table.
+    let arp_layer = EthernetLayer::new(
+        MacAddress::broadcast(),
+        ip.ethernet.src,
+        ip.ethernet.sender.clone(),
+    );
+    let request = AddressResolutionProtocolPacket {
+        htype: 1,
+        ptype: 0x0800,
+        address_length: 6,
+        protocol_length: 4,
+        operation: 1,
+        sender_hardware_address: &arp_layer.src.address,
+        sender_protocol_address: &src_octets,
+        target_hardware_address: &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        target_protocol_address: &dest_octets,
+    };
+    for _try in 0..ARP_REQUEST_TRIES {
+        // Checked before every request so that a reply recorded by another sender ends the wait.
+        if let Some(mac) = IP_TO_MAC_TABLE.sync_lock().get(&ip.dest).copied() {
+            return Some(mac);
+        }
+        net_print!("Requesting the link address of {}\r\n", ip.dest);
+        let mut rp = RawEthernetPacket::new_box();
+        request.send_raw_packet(&arp_layer, &mut rp).await;
+        for _ in 0..ARP_RETRY_YIELDS {
+            crate::executor::AsyncTask::yield_now().await;
+        }
+    }
+    None
 }
 
 /// For sending and receiving ipv4 frames
@@ -1040,6 +1383,9 @@ impl Ip4Layer {
     }
 
     /// Send some data in an ethernet packet
+    ///
+    /// `f` fills in the rest of the ipv4 header and returns the number of bytes that `g` appends
+    /// after it.
     pub async fn send_raw_packet<
         F: FnMut(&mut Ipv4PacketHeader) -> u16,
         G: FnMut(&mut RawEthernetPacket),
@@ -1050,67 +1396,40 @@ impl Ip4Layer {
         rp: &mut RawEthernetPacket,
     ) {
         let mut header = Ipv4PacketHeader::default();
-        loop {
-            {
-                let mut mac_lookup = IP_TO_MAC_TABLE.sync_lock();
-                let look_dst = !mac_lookup.contains_key(&self.dest);
-                if look_dst {
-                    crate::VGA.print_str("NEED TO GET MAC ADDRESS\r\n");
-                    let arp_req = AddressResolutionProtocolPacket {
-                        htype: 1,
-                        ptype: 0x0800,
-                        address_length: 6,
-                        protocol_length: 4,
-                        operation: 1,
-                        sender_hardware_address: &self.ethernet.src.address,
-                        sender_protocol_address: self.src.as_octets(),
-                        target_hardware_address: &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
-                        target_protocol_address: self.dest.as_octets(),
-                    };
-                    let mut rp2 = RawEthernetPacket::new_box();
-                    mac_lookup.insert(self.dest, None);
-                    arp_req.send_raw_packet(&self.ethernet, &mut rp2).await;
-                }
-                if let Some(Some(_)) = mac_lookup.get(&self.dest) {
-                    break;
-                }
+        let (source, destination) = match (header_address(self.src), header_address(self.dest)) {
+            (Some(source), Some(destination)) => (source, destination),
+            _ => {
+                net_print!("Dropping packet, only ipv4 can be sent\r\n");
+                return;
             }
-            crate::executor::AsyncTask::yield_now().await;
-        }
-        crate::VGA.print_str("GOT MAC ADDRESS\r\n");
+        };
+        // The lock on the address table is never held across this await, and the resolved address
+        // is what the frame is actually sent to.
+        let dest_mac = match resolve_mac_address(self).await {
+            Some(mac) => mac,
+            None => {
+                net_print!("Dropping packet, no link address for {}\r\n", self.dest);
+                return;
+            }
+        };
         header.version = 4;
         header.header_size = 5;
-        let i = self.src.as_octets();
-        let srcip = [i[0], i[1], i[2], i[3]];
-        header.source = u32::from_be_bytes(srcip);
-        let i = self.dest.as_octets();
-        let destip = [i[0], i[1], i[2], i[3]];
-        header.destination = u32::from_be_bytes(destip);
+        header.source = source;
+        header.destination = destination;
         header.ttl = 40;
         header.total_length = f(&mut header) + header.header_size as u16 * 4;
-        crate::VGA
-            .print_str_async(&alloc::format!("Ip4 header {:?}\r\n", header))
-            .await;
+        net_print!("Ip4 header {:?}\r\n", header);
         self.ethernet
             .send_raw_packet(
                 0x0800,
                 rp,
-                |p| {},
+                |h| h.destination = dest_mac,
                 |rp| {
-                    crate::VGA.print_str(&alloc::format!(
-                        "IP PACKET IS CURRENT1 {} bytes\r\n",
-                        rp.length
-                    ));
-                    header.add_to_packet(rp);
-                    crate::VGA.print_str(&alloc::format!(
-                        "IP PACKET IS CURRENT2 {} bytes\r\n",
-                        rp.length
-                    ));
+                    if header.add_to_packet(rp).is_err() {
+                        net_print_sync!("Dropping packet, the ip header did not fit\r\n");
+                        return;
+                    }
                     g(rp);
-                    crate::VGA.print_str(&alloc::format!(
-                        "IP PACKET IS CURRENT3 {} bytes\r\n",
-                        rp.length
-                    ));
                 },
             )
             .await;
@@ -1162,14 +1481,10 @@ impl EthernetLayer {
         f(&mut header);
         header.add_to_packet(rp);
         g(rp);
-        {
-            let crc_calc = crc::Crc::<u32>::new(&crc::CRC_32_BZIP2);
-            let c = crc_calc.checksum(&rp.data[0..rp.length]);
-            let c = c.to_be_bytes();
-            rp.data[rp.length..rp.length + 4].copy_from_slice(&c[0..4]);
-            rp.length += 4;
-        }
+        // No frame checksum is appended here. The drivers set the insert-fcs bit on the transmit
+        // descriptor, so the hardware adds a correct one; appending bytes on top of that would put
+        // four bytes the receiver cannot account for at the end of every frame.
         self.sender.write(*rp).await;
-        crate::VGA.print_str("QUEUED A PACKET TO SEND\r\n");
+        net_print_sync!("QUEUED A PACKET TO SEND\r\n");
     }
 }
