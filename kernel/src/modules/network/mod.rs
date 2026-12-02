@@ -77,11 +77,12 @@ const LAST_SOURCE_PORT: u16 = 65535;
 
 /// The number of arp requests sent for one destination before a packet is dropped.
 const ARP_REQUEST_TRIES: u32 = 3;
-/// How many scheduler yields to wait between arp attempts.
+/// How many scheduler yields to wait for an arp reply after each request.
 ///
 /// The delay helpers in [crate::modules::timer] panic when no timer supports arbitrary timing,
-/// which is the same reason the device drivers count yields instead.
-const ARP_RETRY_YIELDS: u32 = 5_000;
+/// which is the same reason the device drivers count yields instead. Measured on qemu this is a
+/// little over fifty milliseconds per attempt.
+const ARP_RETRY_YIELDS: u32 = 50_000;
 
 lazy_static::lazy_static! {
     /// Represents all network adapters for the kernel
@@ -1348,8 +1349,7 @@ async fn resolve_mac_address(ip: &Ip4Layer) -> Option<MacAddress> {
         target_protocol_address: &dest_octets,
     };
     for _try in 0..ARP_REQUEST_TRIES {
-        // Checked before every request so that a reply recorded by another sender ends the wait.
-        if let Some(mac) = IP_TO_MAC_TABLE.sync_lock().get(&ip.dest).copied() {
+        if let Some(mac) = lookup_mac(ip.dest) {
             return Some(mac);
         }
         net_print!("Requesting the link address of {}\r\n", ip.dest);
@@ -1358,8 +1358,19 @@ async fn resolve_mac_address(ip: &Ip4Layer) -> Option<MacAddress> {
         for _ in 0..ARP_RETRY_YIELDS {
             crate::executor::AsyncTask::yield_now().await;
         }
+        // Looked for after waiting as well as before the next request. The reply is recorded by
+        // the receive task at an time of its own, so a reply that lands during the last wait of
+        // the last attempt still has to be seen rather than thrown away.
+        if let Some(mac) = lookup_mac(ip.dest) {
+            return Some(mac);
+        }
     }
     None
+}
+
+/// Look up a recorded link address
+fn lookup_mac(dest: IpAddr) -> Option<MacAddress> {
+    IP_TO_MAC_TABLE.sync_lock().get(&dest).copied()
 }
 
 /// For sending and receiving ipv4 frames

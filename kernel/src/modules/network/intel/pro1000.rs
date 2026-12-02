@@ -10,7 +10,11 @@
 //!
 //! * The receive ring is started with head 0 and tail `RX_DESC_COUNT - 1`, so hardware may write
 //!   descriptors `0 ..= RX_DESC_COUNT - 2`.
-//! * After the driver consumes descriptor `i` it clears the descriptor and writes tail `i + 1`.
+//! * After the driver consumes descriptor `i` it clears the descriptor and writes tail `i`. Pointing
+//!   the tail at the descriptor just released is what keeps one descriptor unoffered: the tail names
+//!   the first descriptor hardware may not write, so writing `i + 1` would leave the tail equal to
+//!   the head the moment the handler catches up with the device, which reads as a ring with no
+//!   buffers at all rather than a full one, and reception stops until the device is reset.
 //! * After preparing transmit descriptor `i` the driver writes tail `i + 1`.
 //!
 //! # Memory shared with the device
@@ -28,8 +32,11 @@
 //!
 //! # Interrupts and locks
 //!
-//! The interrupt handler only uses [crate::IrqGuarded::interrupt_access], pushes packets onto a
-//! stream, and never prints. The asynchronous side acquires `bar0` before `rxbufs` when it needs
+//! The interrupt handler never blocks, never prints, and never waits for a lock. It claims `bar0`
+//! and `rxbufs` with [crate::IrqGuarded::interrupt_try_access], and when an asynchronous user holds
+//! either of them it leaves the cause register unacknowledged and counts the deferral: the device
+//! keeps the level interrupt asserted, so the same event is delivered again once that user is done
+//! and has unmasked the line. The asynchronous side acquires `bar0` before `rxbufs` when it needs
 //! both, matching the handler, and does the register programming before taking the ring lock so
 //! that no two guards are held at once.
 
@@ -83,6 +90,11 @@ const DESC_STATUS_DD: u8 = 1;
 const TIPG_COPPER: u32 = 0x6007;
 /// Interrupt throttling rate in 256ns units, roughly one millisecond.
 const ITR_1MS: u32 = 4000;
+/// The receive delay timer count, in 1.024us increments.
+///
+/// This bounds how long a written back descriptor can wait for an interrupt when the descriptor
+/// threshold cause has not been reached. It must not be zero: see [IntelPro1000Device::enable_interrupts].
+const RX_DELAY_TIMER_COUNTS: u16 = 40;
 /// The number of causes read from the interrupt cause register in one interrupt.
 const MAX_INTERRUPT_PASSES: usize = 4;
 /// How long to wait for the interrupt mask register to accept the requested mask.
@@ -716,6 +728,10 @@ struct IntelPro1000DeviceInternal {
     rx_errors: AtomicU32,
     /// Receive overruns reported by the device.
     rx_overruns: AtomicU32,
+    /// Interrupts the handler could not service because an asynchronous user held the device
+    /// guards. The cause register is left unacknowledged in that case, so the event is delivered
+    /// again once the guard is released: this is a delay, not a lost packet.
+    rx_deferred: AtomicU32,
 }
 
 impl Arc<IntelPro1000DeviceInternal> {
@@ -754,6 +770,7 @@ impl IntelPro1000DeviceInternal {
             rx_dropped: AtomicU32::new(0),
             rx_errors: AtomicU32::new(0),
             rx_overruns: AtomicU32::new(0),
+            rx_deferred: AtomicU32::new(0),
         }
     }
 }
@@ -1075,6 +1092,7 @@ impl NetworkAdapterTrait for IntelPro1000Device {
 
     #[cfg_attr(feature = "backtrace", doors_macros::framed)]
     async fn get_mac_address(&mut self) -> MacAddress {
+        let mut from_eeprom = None;
         if self.detect_eeprom().await {
             let words = (
                 self.read_from_eeprom(0).await,
@@ -1085,27 +1103,39 @@ impl NetworkAdapterTrait for IntelPro1000Device {
                 let w0 = w0.to_le_bytes();
                 let w1 = w1.to_le_bytes();
                 let w2 = w2.to_le_bytes();
-                return MacAddress {
+                from_eeprom = Some(MacAddress {
                     address: [w0[0], w0[1], w1[0], w1[1], w2[0], w2[1]],
-                };
+                });
+            } else {
+                crate::VGA
+                    .print_str_async("Eeprom read failed, using the receive address register\r\n")
+                    .await;
             }
-            crate::VGA
-                .print_str_async("Eeprom read failed, using the receive address register\r\n")
-                .await;
         } else {
             crate::VGA
                 .print_str_async("No eeprom, using the receive address register for the mac\r\n")
                 .await;
         }
-        // Without an eeprom the only source of a mac address is whatever the firmware or a
-        // previous driver left in receive address register 0.
-        let ra = self.get_receive_mac_address(0).await;
-        let mac = ra.mac();
-        if u64::from(mac) == 0 {
-            crate::VGA
-                .print_str_async("Warning: the mac address is all zeroes\r\n")
-                .await;
-        }
+        let mac = match from_eeprom {
+            Some(mac) => mac,
+            None => {
+                // Without an eeprom the only source of a mac address is whatever the firmware or a
+                // previous driver left in receive address register 0.
+                let ra = self.get_receive_mac_address(0).await;
+                let mac = ra.mac();
+                if u64::from(mac) == 0 {
+                    crate::VGA
+                        .print_str_async("Warning: the mac address is all zeroes\r\n")
+                        .await;
+                }
+                mac
+            }
+        };
+        // The transmit path stamps this address into the source field of every frame it hands to
+        // the device, so a peer unicasting a reply back is answering an address the receiver will
+        // actually accept. Reading the address without caching it leaves that field zeroed and the
+        // replies are dropped by the filtering in the receive address registers.
+        self.mac_address = mac;
         mac
     }
 }
@@ -1209,7 +1239,8 @@ impl IntelPro1000Device {
         {
             let buffer = txbufs.data[index].bytes_mut();
             buffer[..len].copy_from_slice(packet);
-            // The upper layers leave the source address empty.
+            // The source address of the frame is whatever this card reports, in preference to
+            // whatever the upper layers put there.
             buffer[6..12].copy_from_slice(&source[..6]);
         }
         {
@@ -1306,15 +1337,25 @@ impl IntelPro1000Device {
             IntelPro1000Registers::TxDescHead,
             IntelPro1000Registers::TxDescTail,
         ];
-        let bar0 = self.internal.bar0.access().await;
-        for r in regs {
-            net_print!("{:?} register is {:x}\r\n", r, bar0.read(*r as u16));
+        // The values are collected first and printed once the guard is released. Printing waits on
+        // the display, and holding the guard masks the interrupt line of the device for as long as
+        // it is held, so printing while holding it makes the card deaf for the length of the dump.
+        let mut values = alloc::vec![0u32; regs.len()];
+        {
+            let bar0 = self.internal.bar0.access().await;
+            for (value, r) in values.iter_mut().zip(regs) {
+                *value = bar0.read(*r as u16);
+            }
+        }
+        for (r, value) in regs.iter().zip(values) {
+            net_print!("{:?} register is {:x}\r\n", r, value);
         }
         net_print!(
-            "rx dropped {} rx errors {} rx overruns {} tx errors {}\r\n",
+            "rx dropped {} rx errors {} rx overruns {} rx deferred {} tx errors {}\r\n",
             self.internal.rx_dropped.load(Ordering::Relaxed),
             self.internal.rx_errors.load(Ordering::Relaxed),
             self.internal.rx_overruns.load(Ordering::Relaxed),
+            self.internal.rx_deferred.load(Ordering::Relaxed),
             self.tx_errors.load(Ordering::Relaxed)
         );
     }
@@ -1561,12 +1602,23 @@ impl IntelPro1000Device {
     /// The interrupt handler for the network card
     ///
     /// Nothing in here may block, print, or panic: it runs with the device interrupt masked and
-    /// holds the device locks. Packets that cannot be used are dropped and counted instead.
+    /// holds the device locks, which it takes without waiting. Packets that cannot be used are
+    /// dropped and counted instead, and work that cannot be taken over at all is left pending by
+    /// [Self::defer_interrupt] rather than waited for.
     fn handle_interrupt(
         this: &Arc<IntelPro1000DeviceInternal>,
         packet: &mut Box<super::super::RawEthernetPacket>,
     ) {
-        let mut bar0 = this.bar0.interrupt_access();
+        // Both guards are claimed before anything is read from the device, and nothing is read from
+        // the device unless both were claimed. See [Self::defer_interrupt].
+        let Some(mut bar0) = this.bar0.interrupt_try_access() else {
+            Self::defer_interrupt(this);
+            return;
+        };
+        let Some(mut rxbufs) = this.rxbufs.interrupt_try_access() else {
+            Self::defer_interrupt(this);
+            return;
+        };
         // The passes are bounded so that a device raising causes faster than they can be serviced
         // cannot hold the interrupt line forever.
         for _pass in 0..MAX_INTERRUPT_PASSES {
@@ -1586,7 +1638,6 @@ impl IntelPro1000Device {
             if !(reason.rxdmt() || reason.rxt() || reason.rxseq() || reason.rxo()) {
                 continue;
             }
-            let mut rxbufs = this.rxbufs.interrupt_access();
             let Some((ring, index)) = rxbufs.as_mut() else {
                 // The receiver has not been set up yet.
                 break;
@@ -1639,8 +1690,35 @@ impl IntelPro1000Device {
                     core::ptr::write_volatile(&mut (*desc).length, 0);
                 }
                 core::sync::atomic::compiler_fence(Ordering::Release);
-                *index = ((*index as usize + 1) % ring.count()) as u8;
+                // The tail names the first descriptor the device may not write, so it must stay
+                // strictly ahead of the head: writing the consumer index itself would mean "no
+                // buffers" as soon as the handler drained the frames that caused this interrupt.
+                // The descriptor freed a moment ago is the one held back as the spare, and it is
+                // handed over by the next consumption.
                 bar0.write(IntelPro1000Registers::RxDescTail as u16, *index as u32);
+                *index = ((*index as usize + 1) % ring.count()) as u8;
+            }
+        }
+    }
+
+    /// Record that an interrupt arrived while an asynchronous user held the device, and hold the
+    /// interrupt line off until that user is finished with it.
+    ///
+    /// Nothing has been read from the cause register, so the device keeps its interrupt pin
+    /// asserted. Masking the line at the controller keeps that pending level interrupt from arriving
+    /// again on every interrupt return; the guard holder unmasks the line when its access ends, and
+    /// the still pending cause is delivered normally at that point. This relies on every guard of
+    /// the device being created with `disable_irq`, so that the end of a critical section always
+    /// re-enables the line.
+    fn defer_interrupt(this: &Arc<IntelPro1000DeviceInternal>) {
+        // The methods of the controller are trait methods, and the trait is not imported anywhere
+        // else in this module.
+        use crate::modules::interrupt::InterruptControllerTrait;
+        this.rx_deferred.fetch_add(1, Ordering::Relaxed);
+        let p = crate::kernel::INTERRUPT_CONTROLLER.read();
+        if let Some(p) = p.as_ref() {
+            for i in this.bar0.irqs() {
+                p.disable_irq_interrupt(i);
             }
         }
     }
@@ -1661,11 +1739,19 @@ impl IntelPro1000Device {
             | InterruptMask::RXDMT
             | InterruptMask::RXO
             | InterruptMask::RXT;
+        let mut mask_took = true;
         {
             let mut bar0 = self.internal.bar0.access().await;
-            // Disable the receive delay timer: report a received packet as soon as it is written
-            // back rather than after a delay.
-            bar0.write(IntelPro1000Registers::Rdtr as u16, Rdtr::new(0, false).0);
+            // The receive delay timer has to be armed with a non zero count. Zero does not mean
+            // "interrupt as soon as a descriptor is written back", it switches the countdown off,
+            // which removes the only receive cause that can fire for a short burst: the descriptor
+            // minimum threshold cause needs half of the receive ring to be used up first. With the
+            // timer off, a handful of packets sit in the ring unnoticed, which is indistinguishable
+            // from a peer that never answered.
+            bar0.write(
+                IntelPro1000Registers::Rdtr as u16,
+                Rdtr::new(RX_DELAY_TIMER_COUNTS, false).0,
+            );
             bar0.write(IntelPro1000Registers::Itr as u16, ITR_1MS);
             // The set register can only set bits, so clear everything first and then set only the
             // causes that are actually serviced.
@@ -1673,7 +1759,10 @@ impl IntelPro1000Device {
             bar0.write(IntelPro1000Registers::Ims as u16, enable.bits());
             // Check that the mask took. Only the requested bits are compared, since unsupported
             // bits read back as zero. This is bounded, and giving up disables the device's
-            // interrupts rather than spinning with the device locked forever.
+            // interrupts rather than spinning with the device locked forever. The retry loop holds
+            // the guard, so it must not print or yield: the guard masks the interrupt line of the
+            // device until it is dropped, which would throw away every receive interrupt that
+            // arrived in the meantime.
             let mut tries = 0;
             loop {
                 let read = bar0.read(IntelPro1000Registers::Ims as u16);
@@ -1683,23 +1772,39 @@ impl IntelPro1000Device {
                 tries += 1;
                 if tries > IMS_VERIFY_TRIES {
                     bar0.write(IntelPro1000Registers::Imc as u16, !0u32);
-                    crate::VGA
-                        .print_str_async("Interrupt mask did not take, interrupts left off\r\n")
-                        .await;
-                    return;
+                    mask_took = false;
+                    break;
                 }
                 bar0.write(IntelPro1000Registers::Ims as u16, enable.bits());
-                crate::executor::AsyncTask::yield_now().await;
             }
             // Reading the cause register clears anything raised during setup.
             let _ = bar0.read(IntelPro1000Registers::Icr as u16);
         }
+        if !mask_took {
+            crate::VGA
+                .print_str_async("Interrupt mask did not take, interrupts left off\r\n")
+                .await;
+            return;
+        }
 
         let c = self.internal.clone();
         let mut packet_buffer = super::super::RawEthernetPacket::new_box();
-        sys.register_irq_handler(irqnum, move || {
+        // Registering can fail: a line that another driver already claimed is not shared. Without
+        // the handler the device would assert an interrupt line that nothing ever acknowledges, so
+        // the causes are cleared again and the device stays silent.
+        if !sys.register_irq_handler(irqnum, move || {
             IntelPro1000Device::handle_interrupt(&c, &mut packet_buffer)
-        });
+        }) {
+            crate::VGA
+                .print_str_async(&format!(
+                    "IRQ {} already has a handler, interrupts left off\r\n",
+                    irqnum
+                ))
+                .await;
+            let mut bar0 = self.internal.bar0.access().await;
+            bar0.write(IntelPro1000Registers::Imc as u16, !0u32);
+            return;
+        }
         sys.enable_irq(irqnum);
     }
 
@@ -1822,6 +1927,20 @@ impl PciFunctionDriverTrait for IntelPro1000 {
                 return;
             }
         };
+        // Both of these are the reset state of the register, which means the interrupt of this
+        // device was never routed: 0xff is the "no interrupt" value of the specification, and 0 is
+        // the timer line. A device without a usable line can still transmit, but the receive path
+        // only ever runs from the interrupt handler, so binding it hands the network stack an
+        // interface that silently never receives anything.
+        if irqnum == 0xff || irqnum == 0 {
+            crate::VGA
+                .print_str_async(&format!(
+                    "Intel pro/1000 interrupt line is {}, which is not a routed irq, not binding\r\n",
+                    irqnum
+                ))
+                .await;
+            return;
+        }
         let com = IrqGuardedInner::new(IrqNumbers::Only1(irqnum), false, true, |_| {}, |_| {});
         let m = IrqGuarded::new(bar0, &com);
         let up = AtomicBool::new(false);
@@ -1879,10 +1998,11 @@ impl PciFunctionDriverTrait for IntelPro1000 {
                 .await;
             return;
         }
-        {
-            let sys = crate::SYSTEM.read();
-            d.enable_interrupts(&sys, irqnum).await;
-        }
+        // The system handle is cloned rather than passed under its read guard: enabling interrupts
+        // masks the interrupt line of the device, which takes a read guard of the same global, and
+        // the guard of the caller would otherwise be held across every await in there.
+        let sys = crate::SYSTEM.read().clone();
+        d.enable_interrupts(&sys, irqnum).await;
         if crate::DEBUG_PRINT.load(Ordering::SeqCst) {
             let bar0 = d.internal.bar0.access().await;
             bar0.hex_dump().await;

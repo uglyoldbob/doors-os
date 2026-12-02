@@ -154,92 +154,24 @@ pub fn finish_irq(irqnum: u8) {
     }
 }
 
-/// The irq handler
-pub extern "x86-interrupt" fn irq0(_: u32) {
-    let handle = super::IRQ_HANDLERS[0].sync_lock();
+/// The irq handler for every legacy interrupt line.
+///
+/// The generic argument is the 8259 interrupt number, which is also the index of the handler in
+/// [super::IRQ_HANDLERS]. Every line is covered, not only the ones the machines in `configs/` happen
+/// to use today: an interrupt delivered on a vector that has no handler faults instead of being
+/// serviced, which for a device such as the pro/1000 means the driver waits forever for an interrupt
+/// that the cpu refused to take.
+pub extern "x86-interrupt" fn generic_irq<const T: u8>(_: u32) {
+    let handle = super::IRQ_HANDLERS[T as usize].sync_lock();
     let h3 = unsafe { handle.unsafe_destroy() };
     let h3 = unsafe { h3.as_mut().unwrap() };
-    finish_irq(0);
     if let Some(h2) = h3 {
         h2();
     }
-}
-
-/// The irq handler
-pub extern "x86-interrupt" fn irq1(_: u32) {
-    let handle = super::IRQ_HANDLERS[1].sync_lock();
-    let h3 = unsafe { handle.unsafe_destroy() };
-    let h3 = unsafe { h3.as_mut().unwrap() };
-    finish_irq(1);
-    if let Some(h2) = h3 {
-        h2();
-    }
-}
-
-/// The irq handler
-pub extern "x86-interrupt" fn irq3(_: u32) {
-    let handle = super::IRQ_HANDLERS[3].sync_lock();
-    let h3 = unsafe { handle.unsafe_destroy() };
-    let h3 = unsafe { h3.as_mut().unwrap() };
-    finish_irq(3);
-    if let Some(h2) = h3 {
-        h2();
-    }
-}
-
-/// The irq handler
-pub extern "x86-interrupt" fn irq4(_: u32) {
-    let handle = super::IRQ_HANDLERS[4].sync_lock();
-    let h3 = unsafe { handle.unsafe_destroy() };
-    let h3 = unsafe { h3.as_mut().unwrap() };
-    finish_irq(4);
-    if let Some(h2) = h3 {
-        h2();
-    }
-}
-
-/// The irq handler
-pub extern "x86-interrupt" fn irq7(_: u32) {
-    let handle = super::IRQ_HANDLERS[7].sync_lock();
-    let h3 = unsafe { handle.unsafe_destroy() };
-    let h3 = unsafe { h3.as_mut().unwrap() };
-    finish_irq(7);
-    if let Some(h2) = h3 {
-        h2();
-    }
-}
-
-/// The irq handler
-pub extern "x86-interrupt" fn irq10(_: u32) {
-    let handle = super::IRQ_HANDLERS[10].sync_lock();
-    let h3 = unsafe { handle.unsafe_destroy() };
-    let h3 = unsafe { h3.as_mut().unwrap() };
-    finish_irq(10);
-    if let Some(h2) = h3 {
-        h2();
-    }
-}
-
-/// The irq handler
-pub extern "x86-interrupt" fn irq11(_: u32) {
-    let handle = super::IRQ_HANDLERS[11].sync_lock();
-    let h3 = unsafe { handle.unsafe_destroy() };
-    let h3 = unsafe { h3.as_mut().unwrap() };
-    finish_irq(11);
-    if let Some(h2) = h3 {
-        h2();
-    }
-}
-
-/// The irq handler
-pub extern "x86-interrupt" fn irq15(_: u32) {
-    let handle = super::IRQ_HANDLERS[15].sync_lock();
-    let h3 = unsafe { handle.unsafe_destroy() };
-    let h3 = unsafe { h3.as_mut().unwrap() };
-    finish_irq(15);
-    if let Some(h2) = h3 {
-        h2();
-    }
+    // The end of interrupt goes last. A level sensitive line is still asserted until the device
+    // acknowledges its own cause register, so acknowledging at the controller first makes the
+    // controller redeliver the event that is being serviced.
+    finish_irq(T);
 }
 
 #[repr(align(16))]
@@ -811,14 +743,22 @@ pub extern "C" fn start32() -> ! {
             idt.set_handler(11, segment_not_present_exception);
             idt.set_handler(13, gpf_exception);
             idt.set_handler(14, page_fault_exception);
-            idt.set_handler_without_arg(0x20, irq0);
-            idt.set_handler_without_arg(0x21, irq1);
-            idt.set_handler_without_arg(0x23, irq3);
-            idt.set_handler_without_arg(0x24, irq4);
-            idt.set_handler_without_arg(0x27, irq7);
-            idt.set_handler_without_arg(0x2a, irq10);
-            idt.set_handler_without_arg(0x2b, irq11);
-            idt.set_handler_without_arg(0x2f, irq15);
+            idt.set_handler_without_arg(0x20, generic_irq::<0>);
+            idt.set_handler_without_arg(0x21, generic_irq::<1>);
+            idt.set_handler_without_arg(0x22, generic_irq::<2>);
+            idt.set_handler_without_arg(0x23, generic_irq::<3>);
+            idt.set_handler_without_arg(0x24, generic_irq::<4>);
+            idt.set_handler_without_arg(0x25, generic_irq::<5>);
+            idt.set_handler_without_arg(0x26, generic_irq::<6>);
+            idt.set_handler_without_arg(0x27, generic_irq::<7>);
+            idt.set_handler_without_arg(0x28, generic_irq::<8>);
+            idt.set_handler_without_arg(0x29, generic_irq::<9>);
+            idt.set_handler_without_arg(0x2a, generic_irq::<10>);
+            idt.set_handler_without_arg(0x2b, generic_irq::<11>);
+            idt.set_handler_without_arg(0x2c, generic_irq::<12>);
+            idt.set_handler_without_arg(0x2d, generic_irq::<13>);
+            idt.set_handler_without_arg(0x2e, generic_irq::<14>);
+            idt.set_handler_without_arg(0x2f, generic_irq::<15>);
         }
     }
 

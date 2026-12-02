@@ -370,6 +370,29 @@ impl<A> AsyncLocked<A> {
         }
     }
 
+    /// Try to lock the mutex, returning the guard only if it is free.
+    ///
+    /// This is the variant for interrupt handlers. [Self::sync_lock] spins until it wins the lock,
+    /// and the holder of the lock is an asynchronous task that cannot be scheduled until the
+    /// interrupt returns, so spinning in a handler would hang the whole kernel.
+    pub fn try_sync_lock(&self) -> Option<AsyncLockedMutexGuard<'_, A>> {
+        if self
+            .lock
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::SeqCst)
+            .is_ok()
+        {
+            PREEMPT_COUNT.fetch_add(1, Ordering::Relaxed);
+            Some(AsyncLockedMutexGuard {
+                lock: &self.lock,
+                data: unsafe { &mut *self.data.get() },
+                wakers: self.wakers.clone(),
+                sync: true,
+            })
+        } else {
+            None
+        }
+    }
+
     /// Lock the mutex, returning the guard
     pub fn lock(&self) -> AsyncLockedMutexGuardFuture<'_, A> {
         AsyncLockedMutexGuardFuture { inner: self }
@@ -680,6 +703,31 @@ impl AsyncLockedArc<Option<crate::kernel::OwnedDevice<crate::TextDisplay>>> {
     }
 }
 
+/// How many device critical sections are currently masked against each irq line.
+///
+/// One interrupt line guards several items of the same device: the register space, the descriptor
+/// rings, and each end of a packet stream are all guarded by the irq of the device, and two
+/// devices can share a line as well. Masking the line without counting meant that releasing the
+/// inner of two overlapping guards re-enabled interrupts while the other guard was still inside
+/// its critical section, which lets the device interrupt handler run against data its holder is
+/// writing. The line is therefore only released once the last guard on it is gone.
+static IRQ_MASK_DEPTH: [core::sync::atomic::AtomicUsize; 256] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; 256];
+
+/// Mask an irq line for a device critical section, unless it is already masked for someone else.
+fn irq_mask(irq: u8) {
+    if IRQ_MASK_DEPTH[irq as usize].fetch_add(1, Ordering::SeqCst) == 0 {
+        crate::SYSTEM.read().disable_irq(irq);
+    }
+}
+
+/// End a device critical section, unmasking the line once no guard on it is left.
+fn irq_unmask(irq: u8) {
+    if IRQ_MASK_DEPTH[irq as usize].fetch_sub(1, Ordering::SeqCst) == 1 {
+        crate::SYSTEM.read().enable_irq(irq);
+    }
+}
+
 /// This is like [IrqGuarded], but for read only types (they don't need a mutex).
 #[derive(Clone)]
 pub struct IrqGuardedSimple<T> {
@@ -703,13 +751,12 @@ impl<T> IrqGuardedSimple<T> {
 
     /// Use the inner value from a non-interrupt context
     pub fn access(&self) -> IrqGuardedSimpleUse<'_, T, NotSafeForInterrupts> {
-        let sys = crate::SYSTEM.read();
         if self.value.disable_all_interrupts {
-            sys.disable_interrupts();
+            crate::SYSTEM.read().disable_interrupts();
         }
         if self.value.disable_irq {
             for i in self.value.irqnums.iter() {
-                sys.disable_irq(i);
+                irq_mask(i);
             }
         }
         for i in self.value.irqnums.iter() {
@@ -765,14 +812,13 @@ impl<'a, T, U> Drop for IrqGuardedSimpleUse<'a, T, U> {
             (self.r.unlock)(i);
         }
         if self.enable_interrupts {
-            let sys = crate::SYSTEM.read();
             if self.enable_irq {
                 for i in self.r.irqnums.iter() {
-                    sys.enable_irq(i);
+                    irq_unmask(i);
                 }
             }
             if self.r.disable_all_interrupts {
-                sys.enable_interrupts();
+                crate::SYSTEM.read().enable_interrupts();
             }
         }
     }
@@ -922,13 +968,16 @@ impl<T> IrqGuarded<T> {
     /// Use the inner value from a non-interrupt context
     #[cfg_attr(feature = "backtrace", doors_macros::framed)]
     pub async fn access(&self) -> IrqGuardedUse<'_, T, NotSafeForInterrupts> {
-        let sys = crate::SYSTEM.read();
+        // The system guard is not held across the masking below: a read guard taken here would
+        // still be held while the masking takes its own, and a recursive read deadlocks whenever a
+        // writer is queued in between. It is not held over the await either, which would keep it
+        // locked while this task is not even running.
         if self.value.disable_all_interrupts {
-            sys.disable_interrupts();
+            crate::SYSTEM.read().disable_interrupts();
         }
         if self.value.disable_irq {
             for i in self.irqs() {
-                sys.disable_irq(i);
+                irq_mask(i);
             }
         }
         for i in self.irqs() {
@@ -945,12 +994,15 @@ impl<T> IrqGuarded<T> {
 
     /// Use the inner value from a synchronous non-interrupt context
     pub fn sync_access(&self) -> IrqGuardedUse<'_, T, NotSafeForInterrupts> {
-        let sys = crate::SYSTEM.read();
         if self.value.disable_all_interrupts {
-            sys.disable_interrupts();
+            crate::SYSTEM.read().disable_interrupts();
         }
-        for i in self.irqs() {
-            sys.disable_irq(i);
+        // The matching unmask in the drop of the guard only happens when `disable_irq` is set, so
+        // masking must be gated on the same flag.
+        if self.value.disable_irq {
+            for i in self.irqs() {
+                irq_mask(i);
+            }
         }
         for i in self.irqs() {
             (self.value.lock)(i);
@@ -973,6 +1025,22 @@ impl<T> IrqGuarded<T> {
             enable_irq: false,
             _phantom: PhantomData,
         }
+    }
+
+    /// Use the inner value from an interrupt context, or return `None` if an asynchronous user
+    /// currently holds the guard.
+    ///
+    /// An interrupt handler must use this rather than [Self::interrupt_access] whenever the data
+    /// can also be reached from a task: [AsyncLocked::sync_lock] spins, and the task that holds
+    /// the guard cannot run until the handler returns.
+    pub fn interrupt_try_access(&self) -> Option<IrqGuardedUse<'_, T, SafeForInterrupts>> {
+        Some(IrqGuardedUse {
+            r: &self.value,
+            val: Some(self.inner.try_sync_lock()?),
+            enable_interrupts: false,
+            enable_irq: false,
+            _phantom: PhantomData,
+        })
     }
 }
 
@@ -1012,14 +1080,13 @@ impl<'a, T, U> Drop for IrqGuardedUse<'a, T, U> {
             (self.r.unlock)(i);
         }
         if self.enable_interrupts {
-            let sys = crate::SYSTEM.read();
             if self.enable_irq {
                 for i in self.r.irqnums.iter() {
-                    sys.enable_irq(i);
+                    irq_unmask(i);
                 }
             }
             if self.r.disable_all_interrupts {
-                sys.enable_interrupts();
+                crate::SYSTEM.read().enable_interrupts();
             }
         }
     }
@@ -1050,7 +1117,15 @@ impl<T> futures::Stream for &IrqStreamReader<T> {
         if let Some(b) = a {
             core::task::Poll::Ready(Some(b))
         } else {
-            self.wakers.access().push(cx.waker().clone()).unwrap();
+            // A full waker queue means the readers of this stream have already left more pending
+            // wakeups than the queue holds. Any queued waker resumes a reader that comes back to
+            // poll this queue, so one is replaced rather than dropping the wakeup, which would
+            // strand the reader until the next element arrived. Panicking here is not an option
+            // either: this runs on the far side of an interrupt handler's wakeup.
+            if self.wakers.access().push(cx.waker().clone()).is_err() {
+                let _ = self.wakers.access().pop();
+                let _ = self.wakers.access().push(cx.waker().clone());
+            }
             core::task::Poll::Pending
         }
     }
@@ -1066,7 +1141,11 @@ impl<T> futures::Stream for IrqStreamReader<T> {
         if let Some(b) = a {
             core::task::Poll::Ready(Some(b))
         } else {
-            self.wakers.access().push(cx.waker().clone()).unwrap();
+            // See the note in the `&IrqStreamReader` implementation of this method.
+            if self.wakers.access().push(cx.waker().clone()).is_err() {
+                let _ = self.wakers.access().pop();
+                let _ = self.wakers.access().push(cx.waker().clone());
+            }
             core::task::Poll::Pending
         }
     }
@@ -1292,7 +1371,13 @@ impl<T> futures::Stream for &StreamReader<T> {
         if let Some(b) = a {
             core::task::Poll::Ready(Some(b))
         } else {
-            self.wakers.push(cx.waker().clone()).unwrap();
+            // A full waker queue only means that more pending wakeups are queued than the queue
+            // holds. Any one of them resumes a reader that comes back to poll this queue, so one is
+            // replaced rather than panicking or dropping the wakeup.
+            if self.wakers.push(cx.waker().clone()).is_err() {
+                let _ = self.wakers.pop();
+                let _ = self.wakers.push(cx.waker().clone());
+            }
             core::task::Poll::Pending
         }
     }
@@ -1308,7 +1393,11 @@ impl<T> futures::Stream for StreamReader<T> {
         if let Some(b) = a {
             core::task::Poll::Ready(Some(b))
         } else {
-            self.wakers.push(cx.waker().clone()).unwrap();
+            // See the note in the `&StreamReader` implementation of this method.
+            if self.wakers.push(cx.waker().clone()).is_err() {
+                let _ = self.wakers.pop();
+                let _ = self.wakers.push(cx.waker().clone());
+            }
             core::task::Poll::Pending
         }
     }

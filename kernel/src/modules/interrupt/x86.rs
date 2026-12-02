@@ -281,6 +281,30 @@ enum InterruptMode {
     },
 }
 
+/// The trigger mode and polarity of a legacy 8259 signal once it is routed through the io apic.
+///
+/// The entries come out of reset as edge sensitive, and an edge sensitive input is only latched on
+/// a transition of the line. The interrupt pin of a pci device is level sensitive and stays asserted
+/// until the device acknowledges the cause, so an event that arrives while the line is already high
+/// produces no new edge and is never delivered: the device sits with a cause register full and a
+/// driver waiting for an interrupt that cannot happen. Programming the entry as level sensitive makes
+/// the controller re evaluate the line when the interrupt is serviced.
+///
+/// The per line values are the legacy defaults: the timer, the keyboard, the real time clock and the
+/// numeric coprocessor are hard wired edge sensitive pulses, which would be lost if they were made
+/// level sensitive, and the two lines that replace the 8259 cascade are low asserting. Everything
+/// else, which includes every line a pci device can be routed to, is level sensitive and high
+/// asserting.
+///
+/// Returns `(level_sensitive, active_low)`.
+fn legacy_line_signal(irq: u8) -> (bool, bool) {
+    match irq {
+        0 | 1 | 8 | 13 => (false, false),
+        2 | 9 => (true, true),
+        _ => (true, false),
+    }
+}
+
 impl IoApic {
     /// Construct a new module wit the specified base address for registers
     pub fn new(addr: usize) -> Self {
@@ -302,6 +326,7 @@ impl IoApic {
                 InterruptMode::Physical { processors: 0 },
                 x as u8,
                 32 + x as u8,
+                x as u8,
             );
         }
         s
@@ -319,9 +344,13 @@ impl IoApic {
         entry.vector()
     }
 
-    /// Writes the redirection entry of an irq so that it is delivered to the `dest`
+    /// Writes the redirection entry of the pin `irq` so that it is delivered to the `dest`
     /// vector using the given destination `mode`, leaving it masked.
-    fn map_irq(&mut self, mode: InterruptMode, irq: u8, dest: u8) {
+    ///
+    /// `legacy` is the 8259 interrupt number the pin carries. It decides the trigger mode and the
+    /// polarity of the entry, which cannot be taken from the pin number when an interrupt source
+    /// override routes a legacy irq somewhere else.
+    fn map_irq(&mut self, mode: InterruptMode, irq: u8, dest: u8, legacy: u8) {
         crate::VGA.print_str(&alloc::format!("IOAPIC MAT {} to {}\r\n", irq, dest));
         let mut this = self.inner.interrupt_access();
         let mut data: u64 = 0;
@@ -340,6 +369,9 @@ impl IoApic {
                 entry.set_destination(processors);
             }
         }
+        let (level, active_low) = legacy_line_signal(legacy);
+        entry.set_mode(level);
+        entry.set_polarity(active_low);
         entry.set_mask(true); //disable irq when mapping it
         entry.set_vector(dest);
         let db1 = entry.lower_half();
@@ -356,6 +388,7 @@ impl IoApic {
                 InterruptMode::Physical { processors: 0 },
                 sys_irq as u8,
                 32 + irq as u8,
+                irq,
             );
         }
     }

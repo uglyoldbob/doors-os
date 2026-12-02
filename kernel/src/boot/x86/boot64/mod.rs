@@ -127,10 +127,15 @@ pub extern "x86-interrupt" fn generic_irq<const T: u8>(_isf: InterruptStackFrame
     let handle = super::IRQ_HANDLERS[T as usize].sync_lock();
     let h3 = unsafe { handle.unsafe_destroy() };
     let h3 = unsafe { h3.as_mut().unwrap() };
-    finish_irq(T);
     if let Some(h2) = h3 {
         h2();
     }
+    // The end of interrupt goes last. The line of a level sensitive device stays asserted until the
+    // device itself acknowledges the cause, so acknowledging at the controller before the handler
+    // runs makes the controller immediately redeliver the event that is being serviced, and it
+    // discards the state the controller uses to notice an event that arrived while the first one
+    // was still being handled.
+    finish_irq(T);
 }
 
 /// The general protection fault handler
