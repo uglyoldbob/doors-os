@@ -75,6 +75,13 @@ const FIRST_SOURCE_PORT: u16 = 49152;
 /// The last source port handed out for outgoing datagrams.
 const LAST_SOURCE_PORT: u16 = 65535;
 
+/// The number of datagrams buffered for one bound udp port.
+///
+/// A datagram that arrives when this is full is dropped rather than queued, because the receive
+/// loop cannot stop for one slow listener. The size is therefore a trade between absorbing a
+/// burst and the buffer memory every bound port holds.
+const UDP_QUEUE_SIZE: usize = 32;
+
 /// The number of arp requests sent for one destination before a packet is dropped.
 const ARP_REQUEST_TRIES: u32 = 3;
 /// How many scheduler yields to wait for an arp reply after each request.
@@ -324,9 +331,19 @@ pub async fn receive_packets(
                                         .get(&d.header.destination)
                                         .cloned();
                                     match port {
+                                        // The datagram is handed over without waiting. Every
+                                        // port and every arp request share this one task, so
+                                        // pausing for a listener that has stopped reading would
+                                        // stop reception for all of them; a full queue sheds
+                                        // datagrams instead, which is what udp is allowed to do.
                                         Some(port) => {
-                                            let d = d.to_owned();
-                                            port.write(d).await;
+                                            let destination = d.header.destination;
+                                            if port.try_write(d.to_owned()).is_err() {
+                                                net_print!(
+                                                    "Dropping udp datagram for port {}, its queue is full\r\n",
+                                                    destination
+                                                );
+                                            }
                                         }
                                         None => net_print!(
                                             "Received udp packet for port {} with no listener\r\n",
@@ -375,7 +392,15 @@ pub async fn receive_packets(
                                 // that asked for it.
                                 let layer = EthernetLayer::new(df.header.source, mymac, s.clone());
                                 let mut rp = RawEthernetPacket::new_box();
-                                reply.send_raw_packet(&layer, &mut rp).await;
+                                // The reply is queued without waiting for room on the transmit
+                                // side. A transmitter that is backed up must not be able to stall
+                                // the reception of everything else, and a station that gets no
+                                // answer retransmits its request.
+                                if !reply.try_send_raw_packet(&layer, &mut rp) {
+                                    net_print!(
+                                        "Dropped an arp reply, the transmit queue is full\r\n"
+                                    );
+                                }
                             }
                         }
                         PacketReference::Unknown(_) => {
@@ -1009,6 +1034,22 @@ impl<'a> AddressResolutionProtocolPacket<'a> {
             .await;
     }
 
+    /// Build the packet ontop of an ethernet layer without waiting for room to transmit it.
+    ///
+    /// Returns [false] when the frame was dropped because the adapter's transmit queue was full.
+    /// The code answering incoming traffic uses this so that a stalled transmitter cannot stall
+    /// reception with it.
+    pub fn try_send_raw_packet(&self, layer: &EthernetLayer, rp: &mut RawEthernetPacket) -> bool {
+        layer.try_send_raw_packet(
+            0x0806,
+            rp,
+            |_h| {},
+            |rp| {
+                self.build_packet(rp);
+            },
+        )
+    }
+
     /// construct a packet in the specified raw packet
     fn build_packet(&self, rp: &mut RawEthernetPacket) {
         // Every field goes through push_data, which reports a packet that does not fit instead of
@@ -1214,7 +1255,7 @@ impl UdpLayer {
     /// layer's traffic to whoever bound it first, and leave the reader handed back here attached to
     /// a queue nothing writes to.
     pub fn new(ipv4: Ip4Layer, source: u16, destin: u16) -> Option<Self> {
-        let c = new_stream(5, 1);
+        let c = new_stream(UDP_QUEUE_SIZE, 2);
         let mut u = UDP_PORTS_INCOMING.sync_lock();
         if u.contains_key(&source) {
             return None;
@@ -1497,5 +1538,32 @@ impl EthernetLayer {
         // four bytes the receiver cannot account for at the end of every frame.
         self.sender.write(*rp).await;
         net_print_sync!("QUEUED A PACKET TO SEND\r\n");
+    }
+
+    /// Send a frame without waiting for room on the adapter's transmit queue.
+    ///
+    /// Builds the frame exactly as [Self::send_raw_packet] does, and returns [false] when there
+    /// was nowhere to queue it. Used by the receive path, which serves every port and every arp
+    /// request in one task and cannot afford to wait on the transmitter.
+    pub fn try_send_raw_packet<
+        F: FnMut(&mut EthernetFrameHeader),
+        G: FnMut(&mut RawEthernetPacket),
+    >(
+        &self,
+        t: u16,
+        rp: &mut RawEthernetPacket,
+        mut f: F,
+        mut g: G,
+    ) -> bool {
+        let mut header = EthernetFrameHeader {
+            destination: self.dest,
+            source: self.src,
+            vlan: None,
+            ethertype: t,
+        };
+        f(&mut header);
+        header.add_to_packet(rp);
+        g(rp);
+        self.sender.try_write(*rp).is_ok()
     }
 }

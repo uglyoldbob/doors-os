@@ -156,6 +156,23 @@ async fn tftp_test() {
     };
     udp.send_data(&[1, 2, 3, 4]).await;
     crate::VGA.print_str("DONE WITH UDP TEST\r\n");
+    // Receiving is the other half of what this test exists to check, and it is the half that
+    // needs the layer kept open: dropping it unbinds the source port, so a peer sending back
+    // afterwards would find no listener. Every datagram the peer sends to the port this layer
+    // bound is reported as it arrives.
+    let mut received = 0;
+    let mut stream = udp.read_stream();
+    while let Some(packet) = stream.next().await {
+        received += 1;
+        crate::VGA.print_str(&alloc::format!(
+            "UDP RECEIVED {} datagram(s): {} bytes from {}:{}: {:02x?}\r\n",
+            received,
+            packet.data().len(),
+            packet.source_port(),
+            packet.destination_port(),
+            packet.data()
+        ));
+    }
 }
 
 #[cfg_attr(feature = "backtrace", doors_macros::framed)]

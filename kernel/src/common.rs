@@ -1096,14 +1096,33 @@ impl<'a, T, U> Drop for IrqGuardedUse<'a, T, U> {
 pub struct IrqStreamReader<T> {
     /// The data queue for the stream
     queue: Arc<IrqGuardedSimple<crossbeam::queue::ArrayQueue<T>>>,
-    /// The wakers for the stream
+    /// The wakers for readers waiting for an element
     wakers: Arc<IrqGuardedSimple<crossbeam::queue::ArrayQueue<Waker>>>,
+    /// The wakers for writers waiting for room in the queue
+    write_wakers: Arc<IrqGuardedSimple<crossbeam::queue::ArrayQueue<Waker>>>,
 }
 
 impl<T> IrqStreamReader<T> {
     /// Get an element synchronously
     pub fn get_next(&self) -> Option<T> {
-        self.queue.access().pop()
+        let item = self.queue.access().pop();
+        if item.is_some() {
+            self.wake_writer();
+        }
+        item
+    }
+
+    /// Resume one writer that parked because the queue was full.
+    ///
+    /// Taking an element is the only thing that creates room, so every successful pop has to do
+    /// this. The write wakers are a queue of their own because the reader wakers are drained by
+    /// writers: parking a writer there would mean nothing could ever wake it, which is how a full
+    /// queue used to strand the network receive task permanently.
+    fn wake_writer(&self) {
+        let waker = self.write_wakers.access().pop();
+        if let Some(w) = waker {
+            w.wake();
+        }
     }
 }
 
@@ -1115,6 +1134,7 @@ impl<T> futures::Stream for &IrqStreamReader<T> {
     ) -> core::task::Poll<Option<Self::Item>> {
         let a = self.queue.access().pop();
         if let Some(b) = a {
+            self.wake_writer();
             core::task::Poll::Ready(Some(b))
         } else {
             // A full waker queue means the readers of this stream have already left more pending
@@ -1139,6 +1159,7 @@ impl<T> futures::Stream for IrqStreamReader<T> {
     ) -> core::task::Poll<Option<Self::Item>> {
         let a = self.queue.access().pop();
         if let Some(b) = a {
+            self.wake_writer();
             core::task::Poll::Ready(Some(b))
         } else {
             // See the note in the `&IrqStreamReader` implementation of this method.
@@ -1157,8 +1178,10 @@ pub struct IrqWriteElement<T> {
     stuff: Option<T>,
     /// The data queue for the stream
     queue: Arc<IrqGuardedSimple<crossbeam::queue::ArrayQueue<T>>>,
-    /// The wakers for the stream
+    /// The wakers for readers waiting for an element
     wakers: Arc<IrqGuardedSimple<crossbeam::queue::ArrayQueue<Waker>>>,
+    /// The wakers for writers waiting for room in the queue
+    write_wakers: Arc<IrqGuardedSimple<crossbeam::queue::ArrayQueue<Waker>>>,
 }
 
 impl<T: Unpin> core::future::Future for IrqWriteElement<T> {
@@ -1167,19 +1190,31 @@ impl<T: Unpin> core::future::Future for IrqWriteElement<T> {
         mut self: Pin<&mut Self>,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Self::Output> {
-        let q = self.queue.access().is_full();
-        if q {
-            let _ = self.wakers.access().push(cx.waker().clone());
+        let Some(t) = self.stuff.take() else {
             return core::task::Poll::Pending;
-        } else {
-            if let Some(t) = self.stuff.take() {
-                self.queue.access().push(t);
+        };
+        // The value is taken out before the push, because another producer can fill the queue
+        // between a fullness check and the push itself. Putting it back and parking is what makes
+        // that race a retry rather than a lost element.
+        //
+        // The result is bound before it is matched on so that the guard of the queue is dropped
+        // with the statement: guarding another structure inside the arms would nest the two, and
+        // the inner one would unmask the interrupt while the outer section still expects it off.
+        let result = self.queue.access().push(t);
+        match result {
+            Ok(()) => {
                 while let Some(w) = self.wakers.interrupt_access().pop() {
                     w.wake();
                 }
-                return core::task::Poll::Ready(());
-            } else {
-                return core::task::Poll::Pending;
+                core::task::Poll::Ready(())
+            }
+            Err(t) => {
+                self.stuff = Some(t);
+                if self.write_wakers.access().push(cx.waker().clone()).is_err() {
+                    let _ = self.write_wakers.access().pop();
+                    let _ = self.write_wakers.access().push(cx.waker().clone());
+                }
+                core::task::Poll::Pending
             }
         }
     }
@@ -1189,8 +1224,10 @@ impl<T: Unpin> core::future::Future for IrqWriteElement<T> {
 pub struct IrqStreamWriter<T> {
     /// The data queue for the stream
     queue: Arc<IrqGuardedSimple<crossbeam::queue::ArrayQueue<T>>>,
-    /// The wakers for the stream
+    /// The wakers for readers waiting for an element
     wakers: Arc<IrqGuardedSimple<crossbeam::queue::ArrayQueue<Waker>>>,
+    /// The wakers for writers waiting for room in the queue
+    write_wakers: Arc<IrqGuardedSimple<crossbeam::queue::ArrayQueue<Waker>>>,
 }
 
 impl<T> Clone for IrqStreamWriter<T> {
@@ -1198,6 +1235,7 @@ impl<T> Clone for IrqStreamWriter<T> {
         Self {
             queue: self.queue.clone(),
             wakers: self.wakers.clone(),
+            write_wakers: self.write_wakers.clone(),
         }
     }
 }
@@ -1210,6 +1248,21 @@ impl<T> IrqStreamWriter<T> {
             w.wake();
         }
         Ok(())
+    }
+
+    /// Add an element to the stream without waiting for room.
+    ///
+    /// The element is handed back when the queue is full. A code path that serves every user of a
+    /// device, like the network receive loop, cannot stop to wait on one slow consumer: the queue
+    /// is a buffer, not a promise, and dropping is the only option that keeps the others running.
+    pub fn try_write(&self, val: T) -> Result<(), T> {
+        let result = self.queue.access().push(val);
+        if result.is_ok() {
+            while let Some(w) = self.wakers.access().pop() {
+                w.wake();
+            }
+        }
+        result
     }
 
     /// Add an element to the stream from a sync context
@@ -1232,6 +1285,7 @@ impl<T> IrqStreamWriter<T> {
             stuff: Some(val),
             queue: self.queue.clone(),
             wakers: self.wakers.clone(),
+            write_wakers: self.write_wakers.clone(),
         }
     }
 }
@@ -1250,14 +1304,20 @@ pub fn new_irq_stream<T>(
         crossbeam::queue::ArrayQueue::new(num_wakers),
         inner,
     ));
+    let write_wakers = Arc::new(IrqGuardedSimple::new(
+        crossbeam::queue::ArrayQueue::new(num_wakers),
+        inner,
+    ));
     (
         IrqStreamReader {
             queue: queue.clone(),
             wakers: wakers.clone(),
+            write_wakers: write_wakers.clone(),
         },
         IrqStreamWriter {
             queue: queue.clone(),
             wakers: wakers.clone(),
+            write_wakers,
         },
     )
 }
@@ -1268,8 +1328,10 @@ pub struct StreamWriteElement<T> {
     stuff: Option<T>,
     /// The data queue for the stream
     queue: Arc<crossbeam::queue::ArrayQueue<T>>,
-    /// The wakers for the stream
+    /// The wakers for readers waiting for an element
     wakers: Arc<crossbeam::queue::ArrayQueue<Waker>>,
+    /// The wakers for writers waiting for room in the queue
+    write_wakers: Arc<crossbeam::queue::ArrayQueue<Waker>>,
 }
 
 impl<T: Unpin> core::future::Future for StreamWriteElement<T> {
@@ -1278,16 +1340,27 @@ impl<T: Unpin> core::future::Future for StreamWriteElement<T> {
         mut self: Pin<&mut Self>,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Self::Output> {
-        let q = self.queue.is_full();
-        if q {
-            let _ = self.wakers.push(cx.waker().clone());
+        let Some(t) = self.stuff.take() else {
             return core::task::Poll::Pending;
-        } else {
-            if let Some(t) = self.stuff.take() {
-                self.queue.push(t);
-                return core::task::Poll::Ready(());
-            } else {
-                return core::task::Poll::Pending;
+        };
+        // See the note in [IrqWriteElement] for why the element is taken out before the push.
+        match self.queue.push(t) {
+            Ok(()) => {
+                // A reader sleeping on an empty queue is only told about the element by this
+                // wakeup. Without it a datagram sits in the queue until something else writes,
+                // which is indistinguishable from the packet never having arrived.
+                while let Some(w) = self.wakers.pop() {
+                    w.wake();
+                }
+                core::task::Poll::Ready(())
+            }
+            Err(t) => {
+                self.stuff = Some(t);
+                if self.write_wakers.push(cx.waker().clone()).is_err() {
+                    let _ = self.write_wakers.pop();
+                    let _ = self.write_wakers.push(cx.waker().clone());
+                }
+                core::task::Poll::Pending
             }
         }
     }
@@ -1297,8 +1370,10 @@ impl<T: Unpin> core::future::Future for StreamWriteElement<T> {
 pub struct StreamWriter<T> {
     /// The data queue for the stream
     queue: Arc<crossbeam::queue::ArrayQueue<T>>,
-    /// The wakers for the stream
+    /// The wakers for readers waiting for an element
     wakers: Arc<crossbeam::queue::ArrayQueue<Waker>>,
+    /// The wakers for writers waiting for room in the queue
+    write_wakers: Arc<crossbeam::queue::ArrayQueue<Waker>>,
     /// the marker for no interrupts
     _marker: NotSafeForInterrupts,
 }
@@ -1308,6 +1383,7 @@ impl<T> Clone for StreamWriter<T> {
         Self {
             queue: self.queue.clone(),
             wakers: self.wakers.clone(),
+            write_wakers: self.write_wakers.clone(),
             _marker: NotSafeForInterrupts,
         }
     }
@@ -1323,23 +1399,43 @@ impl<T> StreamWriter<T> {
         Ok(())
     }
 
+    /// Add an element to the stream without waiting for room.
+    ///
+    /// The element is handed back when the queue is full. This is the delivery method for a path
+    /// that serves every user of the queue at once, like udp reception, where waiting for one
+    /// slow reader would stop every other port being served.
+    pub fn try_write(&self, val: T) -> Result<(), T> {
+        let result = self.queue.push(val);
+        if result.is_ok() {
+            while let Some(w) = self.wakers.pop() {
+                w.wake();
+            }
+        }
+        result
+    }
+
     /// Add an element to the stream from a sync context
     pub fn write_sync<'a>(&'a self, val: T) {
-        loop {
-            let q = self.queue.is_full();
-            if !q {
-                let _ = self.queue.push(val);
-                break;
-            }
+        let mut val = self.queue.push(val).err();
+        while let Some(v) = val.take() {
+            val = self.queue.push(v).err();
+        }
+        while let Some(w) = self.wakers.pop() {
+            w.wake();
         }
     }
 
-    /// Add an element to the stream from an async context
-    pub async fn write<'a>(&'a self, val: T) -> StreamWriteElement<T> {
+    /// Add an element to the stream from an async context, waiting for room if there is none.
+    ///
+    /// This is deliberately not an `async fn`: the value is pushed by polling the returned
+    /// element, and an `async fn` here makes `write(val).await` construct that element, take no
+    /// step into it, and drop it, so nothing is ever written.
+    pub fn write<'a>(&'a self, val: T) -> StreamWriteElement<T> {
         StreamWriteElement {
             stuff: Some(val),
             queue: self.queue.clone(),
             wakers: self.wakers.clone(),
+            write_wakers: self.write_wakers.clone(),
         }
     }
 }
@@ -1348,8 +1444,10 @@ impl<T> StreamWriter<T> {
 pub struct StreamReader<T> {
     /// The data queue for the stream
     queue: Arc<crossbeam::queue::ArrayQueue<T>>,
-    /// The wakers for the stream
+    /// The wakers for readers waiting for an element
     wakers: Arc<crossbeam::queue::ArrayQueue<Waker>>,
+    /// The wakers for writers waiting for room in the queue
+    write_wakers: Arc<crossbeam::queue::ArrayQueue<Waker>>,
     /// the marker for no interrupts
     _marker: NotSafeForInterrupts,
 }
@@ -1357,7 +1455,20 @@ pub struct StreamReader<T> {
 impl<T> StreamReader<T> {
     /// Get an element synchronously
     pub fn get_next(&self) -> Option<T> {
-        self.queue.pop()
+        let item = self.queue.pop();
+        if item.is_some() {
+            self.wake_writer();
+        }
+        item
+    }
+
+    /// Resume one writer that parked because the queue was full.
+    ///
+    /// See [IrqStreamReader::wake_writer].
+    fn wake_writer(&self) {
+        if let Some(w) = self.write_wakers.pop() {
+            w.wake();
+        }
     }
 }
 
@@ -1369,6 +1480,7 @@ impl<T> futures::Stream for &StreamReader<T> {
     ) -> core::task::Poll<Option<Self::Item>> {
         let a = self.queue.pop();
         if let Some(b) = a {
+            self.wake_writer();
             core::task::Poll::Ready(Some(b))
         } else {
             // A full waker queue only means that more pending wakeups are queued than the queue
@@ -1391,6 +1503,7 @@ impl<T> futures::Stream for StreamReader<T> {
     ) -> core::task::Poll<Option<Self::Item>> {
         let a = self.queue.pop();
         if let Some(b) = a {
+            self.wake_writer();
             core::task::Poll::Ready(Some(b))
         } else {
             // See the note in the `&StreamReader` implementation of this method.
@@ -1407,16 +1520,148 @@ impl<T> futures::Stream for StreamReader<T> {
 pub fn new_stream<T>(queue_size: usize, num_wakers: usize) -> (StreamReader<T>, StreamWriter<T>) {
     let queue = Arc::new(crossbeam::queue::ArrayQueue::new(queue_size));
     let wakers = Arc::new(crossbeam::queue::ArrayQueue::new(num_wakers));
+    let write_wakers = Arc::new(crossbeam::queue::ArrayQueue::new(num_wakers));
     (
         StreamReader {
             queue: queue.clone(),
             wakers: wakers.clone(),
+            write_wakers: write_wakers.clone(),
             _marker: NotSafeForInterrupts,
         },
         StreamWriter {
             queue: queue.clone(),
             wakers: wakers.clone(),
+            write_wakers,
             _marker: NotSafeForInterrupts,
         },
     )
+}
+
+/// Test that both kinds of stream hand an element to the reader, and that a writer waiting for
+/// room is resumed by the read that creates it.
+///
+/// Udp delivery goes through every path checked here, and each of them has been broken once:
+///
+/// * The write half of the non interrupt stream was declared as an `async fn` returning the
+///   future that performs the write, which makes `write(x).await` build that future, take no step
+///   into it, and drop it. Nothing was ever queued, so no bound port ever saw a datagram.
+/// * A write that succeeded did not wake the reader waiting on an empty queue, so a datagram sat
+///   in the queue until something else wrote.
+/// * A write that found the queue full parked on the queue of reader wakers, which only writers
+///   ever drain, so the writer was never resumed. The one task that receives every frame was
+///   stranded by a single listener that stopped reading.
+#[doors_macros::doors_test]
+fn stream_delivery_test() -> Result<(), ()> {
+    use core::future::Future;
+    use core::pin::Pin;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::task::{Context, Poll, Waker};
+    use futures::StreamExt;
+
+    /// A waker that counts the wakeups given to it, so that a wakeup can be looked for instead of
+    /// waiting for the task it would have resumed.
+    #[derive(Default)]
+    struct CountingWaker {
+        /// The number of times this waker was woken
+        wakes: AtomicUsize,
+    }
+
+    impl alloc::task::Wake for CountingWaker {
+        fn wake(self: alloc::sync::Arc<Self>) {
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &alloc::sync::Arc<Self>) {
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The number of wakeups a waker has been given.
+    fn wakes(counter: &CountingWaker) -> usize {
+        counter.wakes.load(Ordering::SeqCst)
+    }
+
+    let (mut reader, writer) = new_stream::<u32>(2, 4);
+    // Room for exactly two elements, so a third write has to wait rather than be accepted.
+    writer.try_write(1).map_err(|_| ())?;
+    writer.try_write(2).map_err(|_| ())?;
+    if writer.try_write(3).is_ok() {
+        return Err(());
+    }
+    // A write with no room suspends, and nothing less than a read can resume it.
+    let woken = alloc::sync::Arc::new(CountingWaker::default());
+    let waker = Waker::from(woken.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut pending = writer.write(3);
+    if !matches!(Pin::new(&mut pending).poll(&mut cx), Poll::Pending) {
+        return Err(());
+    }
+    if wakes(&woken) != 0 {
+        return Err(());
+    }
+    if reader.get_next() != Some(1) {
+        return Err(());
+    }
+    if wakes(&woken) != 1 {
+        return Err(());
+    }
+    if !matches!(Pin::new(&mut pending).poll(&mut cx), Poll::Ready(())) {
+        return Err(());
+    }
+    // The element the write waited to hand over is queued behind the one that already fit.
+    if reader.get_next() != Some(2) || reader.get_next() != Some(3) {
+        return Err(());
+    }
+    // A write that fits wakes a reader waiting for data.
+    let sleeping = alloc::sync::Arc::new(CountingWaker::default());
+    let sleep_waker = Waker::from(sleeping.clone());
+    let mut cx = Context::from_waker(&sleep_waker);
+    let mut next = reader.next();
+    if !matches!(Pin::new(&mut next).poll(&mut cx), Poll::Pending) {
+        return Err(());
+    }
+    writer.try_write(4).map_err(|_| ())?;
+    if wakes(&sleeping) == 0 {
+        return Err(());
+    }
+    if !matches!(Pin::new(&mut next).poll(&mut cx), Poll::Ready(Some(4))) {
+        return Err(());
+    }
+    // The read borrow of `reader` has to end before the stream below is used again.
+    drop(next);
+
+    // The guarded stream carries frames to and from every network adapter, and is the one the
+    // code answering arp requests hands frames to.
+    let guard = IrqGuardedInner::new(IrqNumbers::None, false, false, |_| {}, |_| {});
+    let (irq_reader, irq_writer) = new_irq_stream::<u32>(&guard, 2, 4);
+    // What the interrupt handler does on receive has to reach a reader immediately.
+    irq_writer.push_interrupt(1).map_err(|_| ())?;
+    if irq_reader.get_next() != Some(1) {
+        return Err(());
+    }
+    irq_writer.try_write(2).map_err(|_| ())?;
+    irq_writer.try_write(3).map_err(|_| ())?;
+    if irq_writer.try_write(4).is_ok() {
+        return Err(());
+    }
+    let woken = alloc::sync::Arc::new(CountingWaker::default());
+    let waker = Waker::from(woken.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut pending = irq_writer.write(4);
+    if !matches!(Pin::new(&mut pending).poll(&mut cx), Poll::Pending) {
+        return Err(());
+    }
+    if irq_reader.get_next() != Some(2) {
+        return Err(());
+    }
+    if wakes(&woken) != 1 {
+        return Err(());
+    }
+    if !matches!(Pin::new(&mut pending).poll(&mut cx), Poll::Ready(())) {
+        return Err(());
+    }
+    if irq_reader.get_next() != Some(3) || irq_reader.get_next() != Some(4) {
+        return Err(());
+    }
+    Ok(())
 }
