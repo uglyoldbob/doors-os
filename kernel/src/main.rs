@@ -175,6 +175,208 @@ async fn tftp_test() {
     }
 }
 
+/// Report one check of the udp send test.
+///
+/// Every line starts with the same tag so that the result of the test can be read out of a serial
+/// log with a single search, and the statuses mean what they mean in the `network_test` tool:
+/// `WARN` is a condition of the link rather than of the kernel, and `FAIL` is the kernel's own.
+fn udp_send_report(status: &str, name: &str, detail: impl core::fmt::Display) {
+    crate::VGA.print_str(&alloc::format!(
+        "UDP SEND TEST {status:<4} {name}: {detail}\r\n"
+    ));
+}
+
+/// A task that exercises the udp send interface of [modules::network].
+///
+/// The two checks that need no peer on the link come first and are the point of the task: they are
+/// only possible because sending now reports [modules::network::UdpSendError] instead of dropping a
+/// datagram quietly. The datagrams that do go out carry four bytes to port 69 of the peer address,
+/// which is what `tftp_test` sends and therefore what the `network_test` tool verifies frame by
+/// frame; a different size or port would make that tool report the kernel's own traffic as wrong.
+///
+/// Without a peer to answer the arp requests, each datagram aimed at it pays the retries of the
+/// address resolution code in `modules::network`, which is why only a handful are sent.
+#[doors_macros::config_check_equals_attr(network, "true")]
+#[cfg_attr(feature = "backtrace", doors_macros::framed)]
+async fn udp_send_test() {
+    use modules::network::UdpSendError;
+
+    crate::VGA
+        .print_str_async("Starting udp send test\r\n")
+        .await;
+    // The same peer and port `tftp_test` uses, so that both tasks' frames satisfy the same checks.
+    let peer = IpAddr::from_str("11.11.11.11").unwrap();
+    /// The port of the peer that datagrams are sent to.
+    const PEER_PORT: u16 = 69;
+    /// A payload of the one size the `network_test` tool expects from the kernel.
+    const PAYLOAD: [u8; 4] = [0xde, 0xad, 0xbe, 0xef];
+    /// How long to leave between the datagrams, so that the receive task can run.
+    const SEND_DELAY_MS: u32 = 10_000;
+
+    // A sender cannot be built before a driver has registered an adapter, and the two ways that can
+    // fail are reported rather than assumed, so that a machine with no card at all says so.
+    let mut attempts = 0;
+    let sender = loop {
+        match modules::network::UdpSender::new().await {
+            Ok(sender) => break sender,
+            Err(UdpSendError::NoAdapter) => {
+                attempts += 1;
+                if attempts == 100_000 {
+                    crate::VGA.print_str("UDP SEND TEST SKIP no adapter was registered\r\n");
+                    return;
+                }
+                executor::AsyncTask::yield_now().await;
+            }
+            Err(e) => {
+                udp_send_report("FAIL", "building a sender", format_args!("{e}"));
+                return;
+            }
+        }
+    };
+    udp_send_report(
+        "PASS",
+        "building a sender",
+        format_args!("using source port {}", sender.source_port()),
+    );
+
+    // A datagram too long for one frame cannot be fragmented, so it has to be refused here.
+    match sender
+        .send_to(peer, PEER_PORT, &alloc::vec![0u8; 1500])
+        .await
+    {
+        Err(UdpSendError::PayloadTooLong(len)) => udp_send_report(
+            if len == 1500 { "PASS" } else { "FAIL" },
+            "oversize payload refused",
+            format_args!("reported {len} bytes"),
+        ),
+        other => udp_send_report(
+            "FAIL",
+            "oversize payload refused",
+            format_args!("{other:?}"),
+        ),
+    }
+
+    // Only ipv4 can be carried, and a v6 destination has to be reported rather than ignored.
+    match sender
+        .send_to(
+            IpAddr::V6(core::net::Ipv6Addr::LOCALHOST),
+            PEER_PORT,
+            &PAYLOAD,
+        )
+        .await
+    {
+        Err(UdpSendError::NotIpv4) => udp_send_report(
+            "PASS",
+            "ipv6 destination refused",
+            format_args!("nothing was transmitted"),
+        ),
+        other => udp_send_report(
+            "FAIL",
+            "ipv6 destination refused",
+            format_args!("{other:?}"),
+        ),
+    }
+
+    // The datagrams that have to reach the wire are spaced out rather than retried in a tight
+    // loop: the answer a peer gives to an arp request is only recorded when the receive task is
+    // given a turn, and a task that spins on yields starves it. Waiting on a timer between attempts
+    // is what lets a later one resolve the address the first could not.
+    let mut sent = 0;
+    for i in 0..3 {
+        // Only the last byte differs, so each datagram on the wire can be told apart.
+        let mut data = PAYLOAD;
+        data[3] = i;
+        match sender.send_to(peer, PEER_PORT, &data).await {
+            Ok(()) => {
+                sent += 1;
+                udp_send_report(
+                    "PASS",
+                    "UdpSender::send_to",
+                    format_args!("datagram {i} queued"),
+                );
+            }
+            // Nothing the kernel did wrong: the peer simply never answered for the address, which
+            // is what a machine with nothing on the other end of the cable looks like.
+            Err(UdpSendError::NoLinkAddress(ip)) => udp_send_report(
+                "WARN",
+                "UdpSender::send_to",
+                format_args!("datagram {i} dropped, no link address for {ip}"),
+            ),
+            Err(e) => udp_send_report("FAIL", "UdpSender::send_to", format_args!("{e}")),
+        }
+        modules::timer::delay_ms_async(SEND_DELAY_MS).await;
+    }
+
+    // The one shot form of the interface, for a task that has exactly one datagram to produce and
+    // no use for an endpoint of its own.
+    match modules::network::send_udp(peer, PEER_PORT, &PAYLOAD).await {
+        Ok(()) => {
+            sent += 1;
+            udp_send_report("PASS", "send_udp", format_args!("one datagram queued"));
+        }
+        Err(UdpSendError::NoLinkAddress(ip)) => {
+            udp_send_report("WARN", "send_udp", format_args!("no link address for {ip}"))
+        }
+        Err(e) => udp_send_report("FAIL", "send_udp", format_args!("{e}")),
+    }
+
+    // A bound layer is the other way to send, and the one to use when the destination is reused or
+    // when the answers matter: the source port it holds stays out of the reach of every other
+    // sender until it is dropped.
+    let bound = match modules::network::bind_udp(peer, PEER_PORT).await {
+        Ok(layer) => layer,
+        Err(e) => {
+            udp_send_report("FAIL", "bind_udp", format_args!("{e}"));
+            return;
+        }
+    };
+    udp_send_report(
+        "PASS",
+        "bind_udp",
+        format_args!("bound to source port {}", bound.source_port()),
+    );
+    match bound.send(&PAYLOAD).await {
+        Ok(()) => {
+            sent += 1;
+            udp_send_report(
+                "PASS",
+                "UdpLayer::send",
+                format_args!("one datagram queued"),
+            );
+        }
+        Err(UdpSendError::NoLinkAddress(ip)) => udp_send_report(
+            "WARN",
+            "UdpLayer::send",
+            format_args!("no link address for {ip}"),
+        ),
+        Err(e) => udp_send_report("FAIL", "UdpLayer::send", format_args!("{e}")),
+    }
+    udp_send_report(
+        if sent > 0 { "PASS" } else { "WARN" },
+        "finished",
+        format_args!("{sent} of 5 datagrams reached the adapter"),
+    );
+    crate::VGA.print_str("DONE WITH UDP SEND TEST\r\n");
+    // The layer is kept open for the rest of the boot, and with it the source port it bound.
+    // `network_test` sends its own datagrams to the port the last frame it saw came from, so
+    // releasing it here would hand the tool's probes to a port with no listener, and the receive
+    // side of what this task put on the wire would never be seen. Every arrival is reported.
+    let mut received = 0;
+    let mut stream = bound.read_stream();
+    while let Some(packet) = stream.next().await {
+        received += 1;
+        crate::VGA.print_str(&alloc::format!(
+            "UDP SEND TEST RECEIVED {} datagram(s) on port {}: {} bytes from {}:{}: {:02x?}\r\n",
+            received,
+            bound.source_port(),
+            packet.data().len(),
+            packet.source_port(),
+            packet.destination_port(),
+            packet.data()
+        ));
+    }
+}
+
 #[cfg_attr(feature = "backtrace", doors_macros::framed)]
 async fn keyboard_test() {
     crate::VGA
@@ -287,6 +489,7 @@ fn main() -> ! {
         #[doors_macros::config_check_equals_attr(network, "true")]
         {
             executor.spawn(tftp_test()).unwrap();
+            executor.spawn(udp_send_test()).unwrap();
         }
         executor
             .spawn(async {

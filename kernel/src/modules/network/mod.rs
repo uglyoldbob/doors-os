@@ -13,6 +13,11 @@
 //!
 //! The same reasoning applies on the way in. The drivers strip the frame checksum out of received
 //! packets, so a received length never includes it.
+//!
+//! Kernel code that only has to put a datagram on the wire uses [UdpSender] (or the one-shot
+//! [send_udp]); code that also has to hear back uses [get_udp], whose [UdpLayer] keeps a source
+//! port bound so that the receive task can deliver datagrams to it. Both paths report why a
+//! datagram could not be sent as [UdpSendError] rather than dropping it quietly.
 
 use core::net::IpAddr;
 
@@ -182,21 +187,165 @@ fn allocate_source_port() -> Option<u16> {
     None
 }
 
-/// Get an object for sending and receiving udp traffic
+/// The link layer every station uses until there is a way to choose between adapters.
 ///
-/// Returns [None] when no adapter is registered yet, or when every source port is bound. The
-/// caller is expected to retry, so this is not an error in either case.
-pub async fn get_udp(ip: core::net::IpAddr, dest: u16) -> Option<UdpLayer> {
+/// The destination address is a placeholder, because it is resolved per packet in [Ip4Layer]; only
+/// the source address and the transmit queue matter here.
+async fn default_ethernet() -> Result<EthernetLayer, UdpSendError> {
     let adapter = {
         let nal = NETWORK_ADAPTERS.lock().await;
         nal.first_key_value().map(|(_, a)| a.clone())
-    }?;
-    let source = allocate_source_port()?;
-    // The destination mac address is resolved per packet in [Ip4Layer], so the broadcast address
-    // here is only a placeholder for traffic that never reaches an ipv4 header.
-    let el = EthernetLayer::new(MacAddress::broadcast(), adapter.mac, adapter.sender);
-    let ip = Ip4Layer::new(el, ip, IpAddr::from(MY_IPV4_OCTETS));
-    UdpLayer::new(ip, source, dest)
+    }
+    .ok_or(UdpSendError::NoAdapter)?;
+    Ok(EthernetLayer::new(
+        MacAddress::broadcast(),
+        adapter.mac,
+        adapter.sender,
+    ))
+}
+
+/// Get an object for sending and receiving udp traffic
+///
+/// Returns [None] when no adapter is registered yet, or when every source port is bound. The
+/// caller is expected to retry, so this is not an error in either case. Use [bind_udp] to find out
+/// which of them happened.
+pub async fn get_udp(ip: core::net::IpAddr, dest: u16) -> Option<UdpLayer> {
+    bind_udp(ip, dest).await.ok()
+}
+
+/// The reason a udp datagram could not be built or handed to an adapter.
+///
+/// Every variant describes a datagram that left the kernel in no state at all, so a caller that
+/// cares about delivery has to retry or report the loss; nothing here means a peer failed to
+/// acknowledge anything, because udp has no acknowledgements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UdpSendError {
+    /// No network adapter has been registered yet.
+    ///
+    /// Driver probing happens in parallel with the rest of the kernel, so this is normally worth
+    /// retrying rather than treating as a failure.
+    NoAdapter,
+    /// Every port in the dynamic range is already taken by another sender or listener.
+    NoSourcePort,
+    /// The payload cannot be carried by one ethernet frame.
+    ///
+    /// The length is the size that was rejected. Fragmenting at the ipv4 layer is not implemented,
+    /// so the only remedy is a smaller payload.
+    PayloadTooLong(usize),
+    /// The destination is not an ipv4 address, and only ipv4 can be sent.
+    NotIpv4,
+    /// The link address of the destination could not be resolved, so the frame has nowhere to go.
+    ///
+    /// The address that could not be resolved is carried. Either nothing answered the arp requests
+    /// or the destination is on a network the adapter is not attached to.
+    NoLinkAddress(IpAddr),
+}
+
+impl core::fmt::Display for UdpSendError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            UdpSendError::NoAdapter => f.write_str("no network adapter is registered"),
+            UdpSendError::NoSourcePort => f.write_str("no free udp source port"),
+            UdpSendError::PayloadTooLong(len) => {
+                write!(f, "a {len} byte payload does not fit in one frame")
+            }
+            UdpSendError::NotIpv4 => f.write_str("only ipv4 destinations can be sent to"),
+            UdpSendError::NoLinkAddress(ip) => write!(f, "no link address resolved for {ip}"),
+        }
+    }
+}
+
+/// Get an object for sending and receiving udp traffic, reporting why there is none.
+///
+/// The layer returned holds a source port bound for its whole lifetime, which is what allows the
+/// receive task to deliver datagrams to it; the port is released when the layer is dropped.
+///
+/// # Errors
+///
+/// [UdpSendError::NoAdapter] when no adapter is registered yet, and [UdpSendError::NoSourcePort]
+/// when every source port is bound.
+pub async fn bind_udp(ip: core::net::IpAddr, dest: u16) -> Result<UdpLayer, UdpSendError> {
+    let ethernet = default_ethernet().await?;
+    let source = allocate_source_port().ok_or(UdpSendError::NoSourcePort)?;
+    let ip = Ip4Layer::new(ethernet, ip, IpAddr::from(MY_IPV4_OCTETS));
+    UdpLayer::new(ip, source, dest).ok_or(UdpSendError::NoSourcePort)
+}
+
+/// A send only udp endpoint, for kernel code that has to put datagrams on the wire.
+///
+/// Unlike the [UdpLayer] handed out by [bind_udp], a sender is not registered with the receive
+/// task, so it consumes no bound port and no receive queue, and it can send to a different
+/// destination with every call. That is the whole trade: a reply has no listener to arrive at, so
+/// anything that expects an answer wants a [UdpLayer] instead.
+///
+/// [UdpSender::new] fails only when there is no adapter or no free port, both of which can fix
+/// themselves as boot continues, so callers are expected to retry.
+pub struct UdpSender {
+    /// The link layer datagrams are transmitted over, which also holds the transmit queue.
+    ethernet: EthernetLayer,
+    /// The ipv4 address placed in the source field of every datagram.
+    src: IpAddr,
+    /// The port placed in the source field of every datagram.
+    ///
+    /// A sender always uses the same one, so a peer that replies anyway reaches a station that can
+    /// be identified even though nothing here is listening.
+    source: u16,
+}
+
+impl UdpSender {
+    /// Build a sender for the first registered adapter with an ephemeral source port.
+    ///
+    /// # Errors
+    ///
+    /// [UdpSendError::NoAdapter] when no adapter is registered yet, and [UdpSendError::NoSourcePort]
+    /// when every source port is bound.
+    pub async fn new() -> Result<Self, UdpSendError> {
+        Ok(Self {
+            ethernet: default_ethernet().await?,
+            src: IpAddr::from(MY_IPV4_OCTETS),
+            source: allocate_source_port().ok_or(UdpSendError::NoSourcePort)?,
+        })
+    }
+
+    /// The port datagrams are sent from.
+    pub fn source_port(&self) -> u16 {
+        self.source
+    }
+
+    /// Send `data` to `dest`:`dest_port` as one datagram.
+    ///
+    /// The datagram is handed to the adapter's transmit queue; a queue that has to wait for room
+    /// suspends this task, so the queue can only be lost to the conditions reported as errors.
+    ///
+    /// # Errors
+    ///
+    /// [UdpSendError::PayloadTooLong] if the datagram does not fit in one frame,
+    /// [UdpSendError::NotIpv4] if `dest` is not an ipv4 address, and
+    /// [UdpSendError::NoLinkAddress] if the arp requests for `dest` go unanswered.
+    pub async fn send_to(
+        &self,
+        dest: IpAddr,
+        dest_port: u16,
+        data: &[u8],
+    ) -> Result<(), UdpSendError> {
+        let ipv4 = Ip4Layer::new(self.ethernet.clone(), dest, self.src);
+        send_payload(&ipv4, self.source, dest_port, data).await
+    }
+}
+
+/// Send one datagram to `dest`:`dest_port` without keeping any endpoint around.
+///
+/// This is the shortest way for kernel code to produce udp traffic. Each call picks a fresh
+/// ephemeral source port, and nothing is listening on it once the call returns, so replies are
+/// dropped by the receive task; use [bind_udp] or [UdpSender] when a destination is used more than
+/// once, which avoids picking a new port per datagram.
+///
+/// # Errors
+///
+/// The errors of [UdpSender::new] and of [UdpSender::send_to].
+pub async fn send_udp(dest: IpAddr, dest_port: u16, data: &[u8]) -> Result<(), UdpSendError> {
+    let sender = UdpSender::new().await?;
+    sender.send_to(dest, dest_port, data).await
 }
 
 /// A mac address for an ethernet network adapter
@@ -1274,21 +1423,30 @@ impl UdpLayer {
         &self.recv
     }
 
+    /// The port datagrams are sent from, which is also the port [Self::read_stream] delivers to.
+    pub fn source_port(&self) -> u16 {
+        self.source
+    }
+
     /// Send the specified data in a udp packet
+    ///
+    /// Use [Self::send] instead when the difference between a datagram that went out and one that
+    /// was dropped has to be reported. A drop is still logged when extra kernel logging is on.
     pub async fn send_data(&self, d: &[u8]) {
-        let Ok(length) = u16::try_from(d.len()) else {
-            net_print!("Dropping udp payload too long to record: {}\r\n", d.len());
-            return;
-        };
-        let mut rp = RawEthernetPacket::new_box();
-        self.send_raw_packet(
-            &mut rp,
-            |_| length,
-            |rp| {
-                let _ = rp.push_data(d);
-            },
-        )
-        .await;
+        if let Err(e) = self.send(d).await {
+            net_print!("Dropped a udp datagram: {e}\r\n");
+        }
+    }
+
+    /// Send the specified data in a udp packet, reporting why it could not be sent.
+    ///
+    /// # Errors
+    ///
+    /// [UdpSendError::PayloadTooLong] if the datagram does not fit in one frame,
+    /// [UdpSendError::NotIpv4] if the destination is not an ipv4 address, and
+    /// [UdpSendError::NoLinkAddress] if the arp requests for it go unanswered.
+    pub async fn send(&self, d: &[u8]) -> Result<(), UdpSendError> {
+        send_payload(&self.ipv4, self.source, self.destin, d).await
     }
 
     /// Send some data in an ethernet packet
@@ -1296,54 +1454,102 @@ impl UdpLayer {
     /// `f` fills in the udp header and returns the number of payload bytes that `g` will append.
     /// That length is used both for the checksum and for the room check, so `g` must not append
     /// more than `f` reports.
+    ///
+    /// # Errors
+    ///
+    /// [UdpSendError::PayloadTooLong] if the datagram `f` and `g` describe does not fit in one
+    /// frame, and the errors of [Ip4Layer::send_raw_packet].
     pub async fn send_raw_packet<
         F: FnMut(&mut UdpPacketHeader) -> u16,
         G: FnMut(&mut RawEthernetPacket),
     >(
         &self,
         rp: &mut RawEthernetPacket,
-        mut f: F,
-        mut g: G,
-    ) {
-        let mut header = UdpPacketHeader::default();
-        let len = f(&mut header);
-        // The udp length field covers the header and the payload together.
-        let Some(datagram_len) = len.checked_add(8) else {
-            net_print!("Dropping udp datagram with a length too large to encode\r\n");
-            return;
-        };
-        if usize::from(datagram_len) + IP_FRAME_HEADER_BYTES > MAX_FRAME_SIZE {
-            net_print!(
-                "Dropping udp datagram too large for one frame: {}\r\n",
-                datagram_len
-            );
-            return;
-        }
-        header.source = self.source;
-        header.destination = self.destin;
-        header.length = datagram_len;
-        header.checksum = 0;
-        self.ipv4
-            .send_raw_packet(
-                |ipv4| {
-                    ipv4.protocol = 17;
-                    datagram_len
-                },
-                |rp| {
-                    // The checksum covers the payload, which is not in the packet yet, so the
-                    // header is written with a zero checksum field and patched once `g` has run.
-                    let udp_start = rp.length;
-                    header.make_raw_packet(rp);
-                    g(rp);
-                    let checksum = udp_checksum(rp, udp_start, self.ipv4.src, self.ipv4.dest);
-                    if let Some(slot) = rp.data.get_mut(udp_start + 6..udp_start + 8) {
-                        slot.copy_from_slice(&checksum.to_be_bytes());
-                    }
-                },
-                rp,
-            )
-            .await;
+        f: F,
+        g: G,
+    ) -> Result<(), UdpSendError> {
+        send_datagram(&self.ipv4, self.source, self.destin, rp, f, g).await
     }
+}
+
+/// Assemble one udp datagram and hand it to the adapter behind `ipv4`.
+///
+/// `f` fills in the parts of the udp header that this function does not set, and returns the number
+/// of payload bytes `g` appends; that length is used for both the checksum and the room check, so
+/// `g` must not append more than `f` reports.
+///
+/// # Errors
+///
+/// [UdpSendError::PayloadTooLong] when the datagram is longer than one frame can carry, and
+/// whatever [Ip4Layer::send_raw_packet] reports.
+async fn send_datagram<F: FnMut(&mut UdpPacketHeader) -> u16, G: FnMut(&mut RawEthernetPacket)>(
+    ipv4: &Ip4Layer,
+    source: u16,
+    destination: u16,
+    rp: &mut RawEthernetPacket,
+    mut f: F,
+    mut g: G,
+) -> Result<(), UdpSendError> {
+    let mut header = UdpPacketHeader::default();
+    let len = f(&mut header);
+    // The udp length field covers the header and the payload together.
+    let Some(datagram_len) = len.checked_add(8) else {
+        return Err(UdpSendError::PayloadTooLong(usize::from(len)));
+    };
+    if usize::from(datagram_len) + IP_FRAME_HEADER_BYTES > MAX_FRAME_SIZE {
+        // What is reported is the payload on its own, which `datagram_len` includes a header of.
+        return Err(UdpSendError::PayloadTooLong(usize::from(datagram_len - 8)));
+    }
+    header.source = source;
+    header.destination = destination;
+    header.length = datagram_len;
+    header.checksum = 0;
+    ipv4.send_raw_packet(
+        |ipv4| {
+            ipv4.protocol = 17;
+            datagram_len
+        },
+        |rp| {
+            // The checksum covers the payload, which is not in the packet yet, so the
+            // header is written with a zero checksum field and patched once `g` has run.
+            let udp_start = rp.length;
+            header.make_raw_packet(rp);
+            g(rp);
+            let checksum = udp_checksum(rp, udp_start, ipv4.src, ipv4.dest);
+            if let Some(slot) = rp.data.get_mut(udp_start + 6..udp_start + 8) {
+                slot.copy_from_slice(&checksum.to_be_bytes());
+            }
+        },
+        rp,
+    )
+    .await
+}
+
+/// [send_datagram] for a datagram whose payload is exactly `data`.
+async fn send_payload(
+    ipv4: &Ip4Layer,
+    source: u16,
+    destination: u16,
+    data: &[u8],
+) -> Result<(), UdpSendError> {
+    let Ok(length) = u16::try_from(data.len()) else {
+        return Err(UdpSendError::PayloadTooLong(data.len()));
+    };
+    let mut rp = RawEthernetPacket::new_box();
+    send_datagram(
+        ipv4,
+        source,
+        destination,
+        &mut rp,
+        |_| length,
+        // A payload that cannot be checked against the frame size here is caught by
+        // [send_datagram] before anything is written, and [RawEthernetPacket::push_data] refuses to
+        // write past the end of the buffer in any case.
+        |rp| {
+            let _ = rp.push_data(data);
+        },
+    )
+    .await
 }
 
 impl Drop for UdpLayer {
@@ -1438,6 +1644,12 @@ impl Ip4Layer {
     ///
     /// `f` fills in the rest of the ipv4 header and returns the number of bytes that `g` appends
     /// after it.
+    ///
+    /// # Errors
+    ///
+    /// [UdpSendError::NotIpv4] when either address is not an ipv4 address, and
+    /// [UdpSendError::NoLinkAddress] when the destination cannot be resolved. Both mean that nothing
+    /// was transmitted.
     pub async fn send_raw_packet<
         F: FnMut(&mut Ipv4PacketHeader) -> u16,
         G: FnMut(&mut RawEthernetPacket),
@@ -1446,13 +1658,13 @@ impl Ip4Layer {
         mut f: F,
         mut g: G,
         rp: &mut RawEthernetPacket,
-    ) {
+    ) -> Result<(), UdpSendError> {
         let mut header = Ipv4PacketHeader::default();
         let (source, destination) = match (header_address(self.src), header_address(self.dest)) {
             (Some(source), Some(destination)) => (source, destination),
             _ => {
                 net_print!("Dropping packet, only ipv4 can be sent\r\n");
-                return;
+                return Err(UdpSendError::NotIpv4);
             }
         };
         // The lock on the address table is never held across this await, and the resolved address
@@ -1461,7 +1673,7 @@ impl Ip4Layer {
             Some(mac) => mac,
             None => {
                 net_print!("Dropping packet, no link address for {}\r\n", self.dest);
-                return;
+                return Err(UdpSendError::NoLinkAddress(self.dest));
             }
         };
         header.version = 4;
@@ -1485,10 +1697,16 @@ impl Ip4Layer {
                 },
             )
             .await;
+        // The frame has been handed to the transmit queue once the call above returns. The one way
+        // out of it that does not send anything, an ipv4 header that does not fit in the packet
+        // buffer, is unreachable for callers that checked the frame size as [MAX_FRAME_SIZE]
+        // requires, and is reported by the message above rather than by the result.
+        Ok(())
     }
 }
 
 /// For sending and receiving raw ethernet frames
+#[derive(Clone)]
 pub struct EthernetLayer {
     /// The mac address packets are sent to
     dest: MacAddress,

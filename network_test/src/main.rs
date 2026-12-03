@@ -30,8 +30,10 @@
 //! sudo cargo run -p network_test -- --name eth0
 //! ```
 //!
-//! The kernel transmits one datagram per boot (see `tftp_test` in `kernel/src/main.rs`), so start
-//! this before booting the kernel, or boot the kernel again with this already running.
+//! Both kernel tasks that send (`tftp_test` and `udp_send_test` in `kernel/src/main.rs`) send four
+//! payload bytes to port 69 of `--peer-ip`, which is what `--expect-bytes` and `--listen-port`
+//! default to, so start this before booting the kernel, or boot the kernel again with this already
+//! running.
 //!
 //! Note that nothing in the kernel drains the udp receive queue yet, so it holds five datagrams.
 //! Keep `--probe-count` at three or fewer, otherwise the receive task blocks on a full queue and
