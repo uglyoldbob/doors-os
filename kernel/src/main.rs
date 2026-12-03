@@ -178,12 +178,22 @@ async fn tftp_test() {
 /// Report one check of the udp send test.
 ///
 /// Every line starts with the same tag so that the result of the test can be read out of a serial
-/// log with a single search, and the statuses mean what they mean in the `network_test` tool:
-/// `WARN` is a condition of the link rather than of the kernel, and `FAIL` is the kernel's own.
+/// log with a single search.
 fn udp_send_report(status: &str, name: &str, detail: impl core::fmt::Display) {
-    crate::VGA.print_str(&alloc::format!(
-        "UDP SEND TEST {status:<4} {name}: {detail}\r\n"
-    ));
+    udp_test_report("UDP SEND TEST", status, name, detail);
+}
+
+/// Report one check of the udp receive test.
+fn udp_receive_report(status: &str, name: &str, detail: impl core::fmt::Display) {
+    udp_test_report("UDP RECEIVE TEST", status, name, detail);
+}
+
+/// Print one check of a udp test.
+///
+/// The statuses mean what they mean in the `network_test` tool: `WARN` is a condition of the link
+/// rather than of the kernel, and `FAIL` is the kernel's own.
+fn udp_test_report(tag: &str, status: &str, name: &str, detail: impl core::fmt::Display) {
+    crate::VGA.print_str(&alloc::format!("{tag} {status:<4} {name}: {detail}\r\n"));
 }
 
 /// A task that exercises the udp send interface of [modules::network].
@@ -377,6 +387,142 @@ async fn udp_send_test() {
     }
 }
 
+/// A task that exercises the receive side of the udp interface of [modules::network].
+///
+/// What is checked without a peer is the bookkeeping a listener exists to do: that a port can be
+/// bound with each of the three [modules::network::UdpPeer] filters, that listeners with different
+/// filters may hold one port at the same time, and that taking the same binding twice is reported
+/// rather than quietly splitting a peer's traffic between two readers that cannot see each other.
+/// Which of the listeners sharing a port a datagram belongs to is settled by
+/// `udp_peer_matching_test`, a kernel unit test that can try every combination.
+///
+/// The listener that accepts anything is then kept open, because that is the half only a peer on
+/// the link can show: every datagram that reaches it is printed with the address and port it came
+/// from, which is what a filter selects on and what a reply is sent to.
+#[doors_macros::config_check_equals_attr(network, "true")]
+#[cfg_attr(feature = "backtrace", doors_macros::framed)]
+async fn udp_receive_test() {
+    use modules::network::{UdpBindError, UdpListener, UdpPeer};
+
+    crate::VGA
+        .print_str_async("Starting udp receive test\r\n")
+        .await;
+    let peer = IpAddr::from_str("11.11.11.11").unwrap();
+    /// The port of this station all three listeners share.
+    const LISTEN_PORT: u16 = 69;
+    /// A peer's own port, as it appears in the datagrams it sends. A server answering a request
+    /// speaks from the well known port it was asked about, which is what the narrow filters below
+    /// select on.
+    const PEER_PORT: u16 = 69;
+
+    // A port cannot be bound before a driver has registered an adapter, and the wait for one is
+    // bounded so that a machine with no card at all says so instead of spinning forever.
+    let mut attempts = 0;
+    let anything = loop {
+        match UdpListener::bind(LISTEN_PORT, UdpPeer::Any).await {
+            Ok(listener) => break listener,
+            Err(UdpBindError::NoAdapter) => {
+                attempts += 1;
+                if attempts == 100_000 {
+                    crate::VGA.print_str("UDP RECEIVE TEST SKIP no adapter was registered\r\n");
+                    return;
+                }
+                executor::AsyncTask::yield_now().await;
+            }
+            Err(e) => {
+                udp_receive_report("FAIL", "binding a port", format_args!("{e}"));
+                return;
+            }
+        }
+    };
+    udp_receive_report(
+        "PASS",
+        "any sender",
+        format_args!("listening on port {}", anything.port()),
+    );
+
+    // Two narrower listeners on the same port. Neither is in the way of the other, nor of the one
+    // above, because a binding is the port and the filter together.
+    let from_peer = match UdpListener::bind(LISTEN_PORT, UdpPeer::Endpoint(peer, PEER_PORT)).await {
+        Ok(listener) => {
+            udp_receive_report(
+                "PASS",
+                "one address and port",
+                format_args!("also listening on port {LISTEN_PORT} for {peer}:{PEER_PORT}"),
+            );
+            listener
+        }
+        Err(e) => {
+            udp_receive_report("FAIL", "one address and port", format_args!("{e}"));
+            return;
+        }
+    };
+    let from_port = match UdpListener::bind(LISTEN_PORT, UdpPeer::Port(PEER_PORT)).await {
+        Ok(listener) => {
+            udp_receive_report(
+                "PASS",
+                "any address and one port",
+                format_args!(
+                    "also listening on port {LISTEN_PORT} for anyone sending from {PEER_PORT}"
+                ),
+            );
+            listener
+        }
+        Err(e) => {
+            udp_receive_report("FAIL", "any address and one port", format_args!("{e}"));
+            return;
+        }
+    };
+
+    // The same port and filter twice has to be refused. Nothing is read from the two narrow
+    // listeners, which is only safe because a listener whose queue is full sheds datagrams instead
+    // of stopping reception for everybody else.
+    match UdpListener::bind(LISTEN_PORT, UdpPeer::Any).await {
+        Err(UdpBindError::PortInUse(port)) => udp_receive_report(
+            "PASS",
+            "duplicate binding refused",
+            format_args!("port {port} with the same filter was already taken"),
+        ),
+        Err(e) => udp_receive_report("FAIL", "duplicate binding refused", format_args!("{e}")),
+        Ok(_) => udp_receive_report(
+            "FAIL",
+            "duplicate binding refused",
+            format_args!("the second listener took port {LISTEN_PORT} anyway"),
+        ),
+    }
+
+    // What each listener holds, reported so that a log says which bindings were standing at the
+    // time a datagram was or was not delivered.
+    udp_receive_report(
+        "PASS",
+        "bindings",
+        format_args!(
+            "port {LISTEN_PORT} held by {}, {}, and {}",
+            anything.peer(),
+            from_port.peer(),
+            from_peer.peer()
+        ),
+    );
+    crate::VGA.print_str("DONE WITH UDP RECEIVE TEST\r\n");
+    // The three listeners are kept alive by parking on the loosest of them. Dropping any one of
+    // them would release its binding, and the sharing this task just checked would stop being
+    // observable while the machine still has a peer that could exercise it.
+    let mut received = 0;
+    let mut stream = anything.read_stream();
+    while let Some(packet) = stream.next().await {
+        received += 1;
+        crate::VGA.print_str(&alloc::format!(
+            "UDP RECEIVE TEST RECEIVED {} datagram(s) on port {} from {}:{}: {} bytes: {:02x?}\r\n",
+            received,
+            anything.port(),
+            packet.source_address(),
+            packet.source_port(),
+            packet.data().len(),
+            packet.data()
+        ));
+    }
+}
+
 #[cfg_attr(feature = "backtrace", doors_macros::framed)]
 async fn keyboard_test() {
     crate::VGA
@@ -490,6 +636,7 @@ fn main() -> ! {
         {
             executor.spawn(tftp_test()).unwrap();
             executor.spawn(udp_send_test()).unwrap();
+            executor.spawn(udp_receive_test()).unwrap();
         }
         executor
             .spawn(async {

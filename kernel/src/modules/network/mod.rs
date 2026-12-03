@@ -15,13 +15,25 @@
 //! packets, so a received length never includes it.
 //!
 //! Kernel code that only has to put a datagram on the wire uses [UdpSender] (or the one-shot
-//! [send_udp]); code that also has to hear back uses [get_udp], whose [UdpLayer] keeps a source
-//! port bound so that the receive task can deliver datagrams to it. Both paths report why a
-//! datagram could not be sent as [UdpSendError] rather than dropping it quietly.
+//! [send_udp]). Code that receives binds a port: [UdpListener] takes the port and a [UdpPeer]
+//! filter saying whose traffic it wants, which may be one address and port, one port from any
+//! address, or anything, and several listeners may share a port that way as long as the datagram a
+//! peer sends is accepted by only the narrowest of them. [get_udp] and [bind_udp] hand out a
+//! [UdpLayer], which is the connected form: a port that accepts anything, plus one destination its
+//! traffic goes to. Sending from any of them reports why a datagram could not leave as
+//! [UdpSendError], and binding reports why an endpoint could not be taken as [UdpBindError].
+//!
+//! The datagrams a listener is handed are those that arrived on its port at an address this station
+//! answers for, which today means its one ipv4 address, the limited broadcast address, or a
+//! multicast group it was told to accept: there is no way to configure another address to bind to.
 
-use core::net::IpAddr;
+use core::net::{IpAddr, Ipv4Addr};
 
-use alloc::{boxed::Box, collections::btree_map::BTreeMap, string::String};
+use alloc::{
+    boxed::Box,
+    collections::btree_map::{BTreeMap, Entry},
+    string::String,
+};
 use futures::StreamExt;
 
 use crate::{
@@ -102,8 +114,14 @@ lazy_static::lazy_static! {
         AsyncLocked::new(BTreeMap::new());
     /// The lookup table to convert ip addresses to mac addresses
     static ref IP_TO_MAC_TABLE: AsyncLockedArc<BTreeMap<core::net::IpAddr, MacAddress>> = AsyncLockedArc::new(BTreeMap::new());
-    /// The list of udp ports expecting data
-    static ref UDP_PORTS_INCOMING: AsyncLockedArc<BTreeMap<u16, StreamWriter<UdpPacket>>> = AsyncLockedArc::new(BTreeMap::new());
+    /// The listeners expecting incoming datagrams, by the port each one bound and the remote end
+    /// it accepts traffic from.
+    ///
+    /// One port can appear several times with different filters, which is what lets a listener for
+    /// one particular peer share a port with one that accepts anyone. [lookup_listener] decides
+    /// which of them a datagram belongs to.
+    static ref UDP_PORTS_INCOMING: AsyncLockedArc<BTreeMap<(u16, UdpPeer), StreamWriter<UdpPacket>>> =
+        AsyncLockedArc::new(BTreeMap::new());
     /// The next source port to try in [allocate_source_port].
     static ref NEXT_SOURCE_PORT: Locked<u16> = Locked::new(FIRST_SOURCE_PORT);
 }
@@ -169,7 +187,9 @@ pub async fn get_network_adapter(s: &str) -> Option<IrqStreamWriter<RawEthernetP
 /// Pick a source port that nothing else is listening on.
 ///
 /// Ports are taken from the dynamic range and handed out round robin, so a layer that is dropped
-/// and recreated does not immediately collide with its own previous binding.
+/// and recreated does not immediately collide with its own previous binding. A port is taken if any
+/// listener holds it, whatever filter that listener uses, because outgoing datagrams would
+/// otherwise come back split between the new sender and the existing listener.
 fn allocate_source_port() -> Option<u16> {
     let mut next = NEXT_SOURCE_PORT.sync_lock();
     let ports = UDP_PORTS_INCOMING.sync_lock();
@@ -180,24 +200,162 @@ fn allocate_source_port() -> Option<u16> {
         } else {
             port + 1
         };
-        if !ports.contains_key(&port) {
+        if !ports.keys().any(|(bound, _)| *bound == port) {
             return Some(port);
         }
     }
     None
 }
 
-/// The link layer every station uses until there is a way to choose between adapters.
+/// The remote end that a listener accepts incoming datagrams from.
+///
+/// Every listener only ever sees the datagrams that arrive on the port it bound, on the address
+/// this station answers for; this selects among those by where they came from. A listener that
+/// wants one particular peer therefore has to say so, because a port on its own accepts anyone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UdpPeer {
+    /// Datagrams from any address and any port.
+    Any,
+    /// Datagrams sent from this port, whatever address they came from.
+    Port(u16),
+    /// Datagrams sent from this address and this port.
+    Endpoint(IpAddr, u16),
+}
+
+impl UdpPeer {
+    /// True when a datagram that arrived from `address`:`source_port` is one this filter accepts.
+    fn matches(&self, address: IpAddr, source_port: u16) -> bool {
+        match self {
+            UdpPeer::Any => true,
+            UdpPeer::Port(port) => *port == source_port,
+            UdpPeer::Endpoint(peer_address, peer_port) => {
+                *peer_address == address && *peer_port == source_port
+            }
+        }
+    }
+
+    /// How narrow the filter is, least narrow first.
+    ///
+    /// This is the order the variants are declared in, and [matching_peer] uses it to serve a
+    /// datagram to the narrowest listener that accepts it.
+    fn specificity(&self) -> u8 {
+        match self {
+            UdpPeer::Any => 0,
+            UdpPeer::Port(_) => 1,
+            UdpPeer::Endpoint(_, _) => 2,
+        }
+    }
+}
+
+impl core::fmt::Display for UdpPeer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            UdpPeer::Any => f.write_str("any sender"),
+            UdpPeer::Port(port) => write!(f, "any sender from port {port}"),
+            UdpPeer::Endpoint(address, port) => write!(f, "sender {address}:{port}"),
+        }
+    }
+}
+
+/// Take a binding, registering `writer` to receive the datagrams that arrive on `port` from a
+/// remote end matching `peer`.
+///
+/// Returns [false] when that exact binding is already held. Two listeners on one binding would each
+/// silently get part of the traffic with no way of finding out the other existed, which is worse
+/// than refusing the second.
+fn bind_port(port: u16, peer: UdpPeer, writer: StreamWriter<UdpPacket>) -> bool {
+    match UDP_PORTS_INCOMING.sync_lock().entry((port, peer)) {
+        Entry::Vacant(slot) => {
+            slot.insert(writer);
+            true
+        }
+        Entry::Occupied(_) => false,
+    }
+}
+
+/// Release a binding taken by [bind_port], which is what allows the port to be bound again.
+fn unbind_port(port: u16, peer: UdpPeer) {
+    UDP_PORTS_INCOMING.sync_lock().remove(&(port, peer));
+}
+
+/// The listener that a datagram arriving on `port` from `address`:`source_port` belongs to.
+///
+/// The writer is copied out of the table rather than used through it. [AsyncLocked::sync_lock]
+/// spins rather than yielding, so holding it across the write would wedge every other user of the
+/// table if the write suspended on a full queue.
+fn lookup_listener(
+    port: u16,
+    address: IpAddr,
+    source_port: u16,
+) -> Option<StreamWriter<UdpPacket>> {
+    let listeners = UDP_PORTS_INCOMING.sync_lock();
+    matching_peer(
+        listeners
+            .iter()
+            .filter_map(|((listener_port, peer), _)| (*listener_port == port).then_some(peer)),
+        address,
+        source_port,
+    )
+    .and_then(|peer| listeners.get(&(port, *peer)).cloned())
+}
+
+/// The narrowest filter among the ones bound to a port that accepts a datagram from
+/// `address`:`source_port`, or [None] when none of them does.
+///
+/// Split out of [lookup_listener], which needs the table of live listeners, so that the rule about
+/// which of two listeners sharing a port is served can be tested on its own.
+fn matching_peer<'a>(
+    bound: impl Iterator<Item = &'a UdpPeer>,
+    address: IpAddr,
+    source_port: u16,
+) -> Option<&'a UdpPeer> {
+    bound
+        .filter(|peer| peer.matches(address, source_port))
+        .max_by_key(|peer| peer.specificity())
+}
+
+/// Test which listener a datagram is served by when a port carries several filters.
+#[doors_macros::doors_test]
+fn udp_peer_matching_test() -> Result<(), ()> {
+    let peer: IpAddr = [11, 11, 11, 11].into();
+    let other: IpAddr = [11, 11, 11, 13].into();
+    let any = UdpPeer::Any;
+    let by_port = UdpPeer::Port(69);
+    let endpoint = UdpPeer::Endpoint(peer, 69);
+
+    // What each filter accepts, and what it refuses.
+    assert!(matching_peer([any].iter(), other, 1024) == Some(&any));
+    assert!(matching_peer([by_port].iter(), other, 1024).is_none());
+    assert!(matching_peer([by_port].iter(), other, 69) == Some(&by_port));
+    assert!(matching_peer([endpoint].iter(), other, 69).is_none());
+    assert!(matching_peer([endpoint].iter(), peer, 1024).is_none());
+    assert!(matching_peer([endpoint].iter(), peer, 69) == Some(&endpoint));
+
+    // The narrowest listener sharing the port is the one served, and a datagram it refuses still
+    // reaches the listener that accepts anything.
+    let all = [any, by_port, endpoint];
+    assert!(matching_peer(all.iter(), peer, 69) == Some(&endpoint));
+    assert!(matching_peer(all.iter(), peer, 1024) == Some(&any));
+    assert!(matching_peer(all.iter(), other, 69) == Some(&by_port));
+
+    // Nothing bound, or something bound that accepts neither this peer nor this port.
+    assert!(matching_peer(core::iter::empty(), peer, 69).is_none());
+    assert!(matching_peer([by_port].iter(), peer, 70).is_none());
+    Ok(())
+}
+
+/// The link layer every station uses until there is a way to choose between adapters, or [None]
+/// while no adapter has been registered.
 ///
 /// The destination address is a placeholder, because it is resolved per packet in [Ip4Layer]; only
-/// the source address and the transmit queue matter here.
-async fn default_ethernet() -> Result<EthernetLayer, UdpSendError> {
+/// the source address and the transmit queue matter here. Every caller treats a missing adapter as
+/// worth retrying, so the reason is left for them to name.
+async fn default_ethernet() -> Option<EthernetLayer> {
     let adapter = {
         let nal = NETWORK_ADAPTERS.lock().await;
         nal.first_key_value().map(|(_, a)| a.clone())
-    }
-    .ok_or(UdpSendError::NoAdapter)?;
-    Ok(EthernetLayer::new(
+    }?;
+    Some(EthernetLayer::new(
         MacAddress::broadcast(),
         adapter.mac,
         adapter.sender,
@@ -265,10 +423,42 @@ impl core::fmt::Display for UdpSendError {
 /// [UdpSendError::NoAdapter] when no adapter is registered yet, and [UdpSendError::NoSourcePort]
 /// when every source port is bound.
 pub async fn bind_udp(ip: core::net::IpAddr, dest: u16) -> Result<UdpLayer, UdpSendError> {
-    let ethernet = default_ethernet().await?;
+    let ethernet = default_ethernet().await.ok_or(UdpSendError::NoAdapter)?;
     let source = allocate_source_port().ok_or(UdpSendError::NoSourcePort)?;
     let ip = Ip4Layer::new(ethernet, ip, IpAddr::from(MY_IPV4_OCTETS));
     UdpLayer::new(ip, source, dest).ok_or(UdpSendError::NoSourcePort)
+}
+
+/// Why a udp port could not be bound for reception.
+///
+/// The two conditions are the ones a caller can act on: waiting for a driver in the first case, and
+/// choosing another port or a narrower [UdpPeer] in the second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdpBindError {
+    /// No network adapter has been registered yet.
+    ///
+    /// Driver probing happens in parallel with the rest of the kernel, so this is normally worth
+    /// retrying rather than treating as a failure.
+    NoAdapter,
+    /// A listener already holds this port with this exact peer filter.
+    ///
+    /// The port that could not be taken is carried. Another listener using a different filter on
+    /// the same port is not in the way, and both keep receiving what they asked for.
+    PortInUse(u16),
+}
+
+impl core::fmt::Display for UdpBindError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            UdpBindError::NoAdapter => f.write_str("no network adapter is registered"),
+            UdpBindError::PortInUse(port) => {
+                write!(
+                    f,
+                    "port {port} is already bound by a listener with the same peer filter"
+                )
+            }
+        }
+    }
 }
 
 /// A send only udp endpoint, for kernel code that has to put datagrams on the wire.
@@ -301,7 +491,7 @@ impl UdpSender {
     /// when every source port is bound.
     pub async fn new() -> Result<Self, UdpSendError> {
         Ok(Self {
-            ethernet: default_ethernet().await?,
+            ethernet: default_ethernet().await.ok_or(UdpSendError::NoAdapter)?,
             src: IpAddr::from(MY_IPV4_OCTETS),
             source: allocate_source_port().ok_or(UdpSendError::NoSourcePort)?,
         })
@@ -470,24 +660,25 @@ pub async fn receive_packets(
                                         net_print!("Received udp packet with a bad checksum\r\n");
                                         continue;
                                     }
-                                    // The writer is copied out of the table rather than used
-                                    // through it. [AsyncLocked::sync_lock] spins rather than
-                                    // yielding, so holding it across the write below would wedge
-                                    // every other user of the table if the write suspended on a
-                                    // full queue.
-                                    let port = UDP_PORTS_INCOMING
-                                        .sync_lock()
-                                        .get(&d.header.destination)
-                                        .cloned();
-                                    match port {
+                                    // The sender's address comes from the ipv4 header, and picks
+                                    // which of the listeners that share the destination port, if
+                                    // any, the datagram belongs to. It is recorded on the packet as
+                                    // well, so that a listener can tell its peers apart and reply.
+                                    let source =
+                                        IpAddr::V4(Ipv4Addr::from(ipv4_packet.header.source));
+                                    let destination = d.header.destination;
+                                    match lookup_listener(
+                                        destination,
+                                        source,
+                                        d.header.source,
+                                    ) {
                                         // The datagram is handed over without waiting. Every
                                         // port and every arp request share this one task, so
                                         // pausing for a listener that has stopped reading would
                                         // stop reception for all of them; a full queue sheds
                                         // datagrams instead, which is what udp is allowed to do.
-                                        Some(port) => {
-                                            let destination = d.header.destination;
-                                            if port.try_write(d.to_owned()).is_err() {
+                                        Some(listener) => {
+                                            if listener.try_write(d.to_owned(source)).is_err() {
                                                 net_print!(
                                                     "Dropping udp datagram for port {}, its queue is full\r\n",
                                                     destination
@@ -495,8 +686,9 @@ pub async fn receive_packets(
                                             }
                                         }
                                         None => net_print!(
-                                            "Received udp packet for port {} with no listener\r\n",
-                                            d.header.destination
+                                            "Received udp packet for port {} from {} with no matching listener\r\n",
+                                            destination,
+                                            source
                                         ),
                                     }
                                 }
@@ -556,6 +748,12 @@ pub async fn receive_packets(
                             net_print!("Received unknown packet: {:02x?}\r\n", df);
                         }
                     }
+                } else {
+                    // The outer frame parsed, so this is a frame whose contents did not: an ipv4
+                    // header that is malformed or claims to be a fragment, or a datagram whose
+                    // length field disagrees with the frame. Without a word here, a peer whose
+                    // traffic is being refused has nothing to look at but silence.
+                    net_print!("Received a frame whose contents could not be parsed\r\n");
                 }
                 net_print!("Done processing packet\r\n");
             } else {
@@ -750,6 +948,12 @@ pub struct UdpPacketHeader {
 pub struct UdpPacket {
     /// The header of the packet
     header: UdpPacketHeader,
+    /// The address the datagram was sent from.
+    ///
+    /// Not part of the udp header, which carries only ports, so the receive path records it from
+    /// the ipv4 header the datagram arrived in. Without it a listener could neither tell its peers
+    /// apart nor reply to the one that sent a datagram.
+    source: IpAddr,
     /// The actual packet data
     data: Box<[u8]>,
 }
@@ -763,6 +967,11 @@ impl UdpPacket {
     /// The port the datagram arrived on.
     pub fn destination_port(&self) -> u16 {
         self.header.destination
+    }
+
+    /// The address the datagram was sent from.
+    pub fn source_address(&self) -> IpAddr {
+        self.source
     }
 
     /// The payload of the datagram.
@@ -808,10 +1017,14 @@ impl<'a> UdpPacketReference<'a> {
         let _ = rp.push_data(self.data);
     }
 
-    /// Convert to an owned packet
-    pub fn to_owned(self) -> UdpPacket {
+    /// Convert to an owned packet, recording `source` as the address it was sent from.
+    ///
+    /// The address comes from the ipv4 header rather than from the bytes the reference was parsed
+    /// out of, so the code that read the frame has to hand it over.
+    pub fn to_owned(self, source: IpAddr) -> UdpPacket {
         UdpPacket {
             header: self.header,
+            source,
             data: Box::from(self.data),
         }
     }
@@ -1385,47 +1598,153 @@ impl RawEthernetPacket {
     }
 }
 
-/// For sending and receiving udp frames
+/// A local udp port bound for reception.
+///
+/// A listener receives the datagrams that arrive on [Self::port] and that [Self::peer] accepts, and
+/// hands them to [Self::read_stream]. Because it owns a port, it is also the natural thing to reply
+/// with: [Self::send_to] sends from the same port, so the answer reaches a peer as a reply to the
+/// datagram it sent rather than as traffic from an unrelated one.
+///
+/// The port is released when the listener is dropped.
+pub struct UdpListener {
+    /// The port of this station the datagrams are delivered to.
+    port: u16,
+    /// The remote ends whose datagrams are delivered.
+    peer: UdpPeer,
+    /// The link layer replies are transmitted over, which also holds the transmit queue.
+    ethernet: EthernetLayer,
+    /// The ipv4 address of this station, placed in the source field of a reply.
+    src: IpAddr,
+    /// The receiver side of the datagrams this listener accepts.
+    recv: StreamReader<UdpPacket>,
+}
+
+impl UdpListener {
+    /// Bind `port` on this station, accepting the datagrams that arrive on it from a remote end
+    /// matching `peer`.
+    ///
+    /// Only the address of this station is selected by the port, because there is one address: the
+    /// kernel has no way to answer for another, and datagrams for an address it does not answer for
+    /// are dropped before any listener is consulted.
+    ///
+    /// # Errors
+    ///
+    /// [UdpBindError::NoAdapter] when no adapter is registered yet, and [UdpBindError::PortInUse]
+    /// when a listener already holds this port with this same filter.
+    pub async fn bind(port: u16, peer: UdpPeer) -> Result<Self, UdpBindError> {
+        let ethernet = default_ethernet().await.ok_or(UdpBindError::NoAdapter)?;
+        Self::bound(ethernet, IpAddr::from(MY_IPV4_OCTETS), port, peer)
+    }
+
+    /// Take `port` for `peer` on a link layer the caller has already chosen.
+    ///
+    /// This is what [UdpLayer] binds with, so that both forms of endpoint register and release a
+    /// binding in exactly the same way.
+    fn bound(
+        ethernet: EthernetLayer,
+        src: IpAddr,
+        port: u16,
+        peer: UdpPeer,
+    ) -> Result<Self, UdpBindError> {
+        let c = new_stream(UDP_QUEUE_SIZE, 2);
+        if !bind_port(port, peer, c.1) {
+            return Err(UdpBindError::PortInUse(port));
+        }
+        Ok(Self {
+            port,
+            peer,
+            ethernet,
+            src,
+            recv: c.0,
+        })
+    }
+
+    /// The port of this station datagrams are received on.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The remote ends whose datagrams are delivered to this listener.
+    pub fn peer(&self) -> UdpPeer {
+        self.peer
+    }
+
+    /// The datagrams accepted for this binding, in the order they arrived.
+    pub fn read_stream(&self) -> &StreamReader<UdpPacket> {
+        &self.recv
+    }
+
+    /// Send `data` to `dest`:`dest_port` from this listener's port.
+    ///
+    /// The address and port to reply to are on the datagram that arrived: see
+    /// [UdpPacket::source_address] and [UdpPacket::source_port].
+    ///
+    /// # Errors
+    ///
+    /// [UdpSendError::PayloadTooLong] if the datagram does not fit in one frame,
+    /// [UdpSendError::NotIpv4] if `dest` is not an ipv4 address, and
+    /// [UdpSendError::NoLinkAddress] if the arp requests for `dest` go unanswered.
+    pub async fn send_to(
+        &self,
+        dest: IpAddr,
+        dest_port: u16,
+        data: &[u8],
+    ) -> Result<(), UdpSendError> {
+        let ipv4 = Ip4Layer::new(self.ethernet.clone(), dest, self.src);
+        send_payload(&ipv4, self.port, dest_port, data).await
+    }
+}
+
+impl Drop for UdpListener {
+    fn drop(&mut self) {
+        // Releasing the binding is what allows the port to be taken again, both by [bind_port] and
+        // by [allocate_source_port].
+        unbind_port(self.port, self.peer);
+    }
+}
+
+/// For sending and receiving udp frames with one destination
 pub struct UdpLayer {
+    /// The bound port, which receives everything sent to it, and transmits anything sent elsewhere.
+    listener: UdpListener,
     /// The ipv4 layer the datagrams are carried over
     ipv4: Ip4Layer,
-    /// The port datagrams are sent from
-    source: u16,
     /// The port datagrams are sent to
     destin: u16,
-    /// The receiver side of packets sent to us
-    recv: StreamReader<UdpPacket>,
 }
 
 impl UdpLayer {
     /// Construct a new layer for sending packets
     ///
-    /// Returns [None] when `source` is already bound. Silently sharing a port would deliver this
-    /// layer's traffic to whoever bound it first, and leave the reader handed back here attached to
-    /// a queue nothing writes to.
+    /// Returns [None] when `source` is already bound with the filter this kind of endpoint uses.
+    /// Silently sharing a binding would deliver this layer's traffic to whoever bound it first, and
+    /// leave the reader handed back here attached to a queue nothing writes to.
     pub fn new(ipv4: Ip4Layer, source: u16, destin: u16) -> Option<Self> {
-        let c = new_stream(UDP_QUEUE_SIZE, 2);
-        let mut u = UDP_PORTS_INCOMING.sync_lock();
-        if u.contains_key(&source) {
-            return None;
-        }
-        u.insert(source, c.1);
-        Some(Self {
-            ipv4,
+        let listener = UdpListener::bound(
+            ipv4.ethernet.clone(),
+            ipv4.src,
             source,
+            // A layer built for a destination receives everything sent to its port, as it always
+            // has: the destination is where its traffic goes, not a limit on who may write to it.
+            // A listener that wants one peer's traffic only is a [UdpListener].
+            UdpPeer::Any,
+        )
+        .ok()?;
+        Some(Self {
+            listener,
+            ipv4,
             destin,
-            recv: c.0,
         })
     }
 
     /// The datagrams sent to this layer's source port.
     pub fn read_stream(&self) -> &StreamReader<UdpPacket> {
-        &self.recv
+        self.listener.read_stream()
     }
 
     /// The port datagrams are sent from, which is also the port [Self::read_stream] delivers to.
     pub fn source_port(&self) -> u16 {
-        self.source
+        self.listener.port()
     }
 
     /// Send the specified data in a udp packet
@@ -1446,7 +1765,25 @@ impl UdpLayer {
     /// [UdpSendError::NotIpv4] if the destination is not an ipv4 address, and
     /// [UdpSendError::NoLinkAddress] if the arp requests for it go unanswered.
     pub async fn send(&self, d: &[u8]) -> Result<(), UdpSendError> {
-        send_payload(&self.ipv4, self.source, self.destin, d).await
+        send_payload(&self.ipv4, self.listener.port(), self.destin, d).await
+    }
+
+    /// Send `data` to `dest`:`dest_port` rather than to the destination this layer was built for.
+    ///
+    /// Useful for answering a datagram read from [Self::read_stream] with a reply that goes
+    /// somewhere other than the peer this layer sends to in general; the datagram carries both the
+    /// address ([UdpPacket::source_address]) and the port ([UdpPacket::source_port]) to answer to.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [UdpListener::send_to].
+    pub async fn send_to(
+        &self,
+        dest: IpAddr,
+        dest_port: u16,
+        d: &[u8],
+    ) -> Result<(), UdpSendError> {
+        self.listener.send_to(dest, dest_port, d).await
     }
 
     /// Send some data in an ethernet packet
@@ -1468,7 +1805,7 @@ impl UdpLayer {
         f: F,
         g: G,
     ) -> Result<(), UdpSendError> {
-        send_datagram(&self.ipv4, self.source, self.destin, rp, f, g).await
+        send_datagram(&self.ipv4, self.listener.port(), self.destin, rp, f, g).await
     }
 }
 
@@ -1550,14 +1887,6 @@ async fn send_payload(
         },
     )
     .await
-}
-
-impl Drop for UdpLayer {
-    fn drop(&mut self) {
-        // Unbinding the port is what allows it to be handed out again, both here and by
-        // [allocate_source_port].
-        UDP_PORTS_INCOMING.sync_lock().remove(&self.source);
-    }
 }
 
 /// The number used in an ipv4 header for an address, or [None] if it is not an ipv4 address.
