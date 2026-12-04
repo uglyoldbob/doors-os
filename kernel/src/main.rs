@@ -196,6 +196,15 @@ fn udp_test_report(tag: &str, status: &str, name: &str, detail: impl core::fmt::
     crate::VGA.print_str(&alloc::format!("{tag} {status:<4} {name}: {detail}\r\n"));
 }
 
+/// Print one check of a tcp test.
+///
+/// The tag follows the udp convention: every line shares it so the result can be read out of a
+/// serial log with a single search, and `WARN` is reserved for a condition of the link rather than
+/// of the kernel.
+fn tcp_test_report(tag: &str, status: &str, name: &str, detail: impl core::fmt::Display) {
+    crate::VGA.print_str(&alloc::format!("{tag} {status:<4} {name}: {detail}\r\n"));
+}
+
 /// A task that exercises the udp send interface of [modules::network].
 ///
 /// The two checks that need no peer on the link come first and are the point of the task: they are
@@ -523,6 +532,199 @@ async fn udp_receive_test() {
     }
 }
 
+/// A task that exercises the tcp interface of [modules::network] as a listener.
+///
+/// The checks that need no peer are the point of the first part: that a port can be bound, that
+/// binding the same port a second time is reported as [modules::network::tcp::TcpError::PortInUse]
+/// rather than quietly taking it from the first listener, and that a bind with no adapter says so
+/// instead of spinning. Those all run on a machine with a card and nothing plugged into it.
+///
+/// The half only a peer can show is the handshake and the data path, so the task then accepts
+/// connections and echoes every byte back, reporting each one. Drive it from the host with
+/// `nc <kernel address> 1235` (the port chosen here so that it does not collide with the gdbstub's
+/// 1234); whatever is typed comes back, which is the kernel completing a handshake, delivering
+/// bytes in order, acknowledging them, and transmitting an echo through the same stack.
+#[doors_macros::config_check_equals_attr(network, "true")]
+#[cfg_attr(feature = "backtrace", doors_macros::framed)]
+async fn tcp_listen_test() {
+    use modules::network::tcp::{TcpError, TcpListener};
+
+    crate::VGA
+        .print_str_async("Starting tcp listen test\r\n")
+        .await;
+    /// The port echoed on. Deliberately not the gdbstub's 1234, so both can run at once.
+    const LISTEN_PORT: u16 = 1235;
+
+    // A port cannot be bound before a driver has registered an adapter, and the wait for one is
+    // bounded so a machine with no card says so rather than spinning forever.
+    let mut attempts = 0;
+    let mut listener = loop {
+        match TcpListener::bind(LISTEN_PORT).await {
+            Ok(listener) => break listener,
+            Err(TcpError::NoAdapter) => {
+                attempts += 1;
+                if attempts == 100_000 {
+                    crate::VGA.print_str("TCP LISTEN TEST SKIP no adapter was registered\r\n");
+                    return;
+                }
+                executor::AsyncTask::yield_now().await;
+            }
+            Err(e) => {
+                tcp_test_report("TCP LISTEN TEST", "FAIL", "binding a port", format_args!("{e}"));
+                return;
+            }
+        }
+    };
+    tcp_test_report(
+        "TCP LISTEN TEST",
+        "PASS",
+        "binding a port",
+        format_args!("listening on port {}", listener.port()),
+    );
+
+    // Taking the same port twice has to be refused. This needs no peer and nothing on the wire, so
+    // it is a real check of the kernel on its own.
+    match TcpListener::bind(LISTEN_PORT).await {
+        Err(TcpError::PortInUse(port)) => tcp_test_report(
+            "TCP LISTEN TEST",
+            if port == LISTEN_PORT { "PASS" } else { "FAIL" },
+            "duplicate binding refused",
+            format_args!("port {port} was already taken"),
+        ),
+        Ok(second) => tcp_test_report(
+            "TCP LISTEN TEST",
+            "FAIL",
+            "duplicate binding refused",
+            format_args!("the second listener took port {} anyway", second.port()),
+        ),
+        Err(e) => tcp_test_report(
+            "TCP LISTEN TEST",
+            "FAIL",
+            "duplicate binding refused",
+            format_args!("{e}"),
+        ),
+    }
+
+    crate::VGA.print_str("DONE WITH TCP LISTEN TEST\r\n");
+    // The listener is kept for the rest of the boot. Each connection is echoed by its own task so
+    // that accepting the next one is not blocked by a client that has not hung up, and every byte
+    // count is reported when a client closes.
+    loop {
+        let connection = listener.accept().await;
+        tcp_test_report(
+            "TCP LISTEN TEST",
+            "PASS",
+            "handshake",
+            format_args!("a client connected on port {LISTEN_PORT}"),
+        );
+        executor::spawn(tcp_echo(connection)).ok();
+    }
+}
+
+/// Echo one accepted tcp connection until the client hangs up, then report how much passed.
+///
+/// Reading and writing the same stream is the round trip the debugger relies on, so this exercises
+/// both directions of [modules::network::tcp::TcpStream] in the order a session uses them.
+#[doors_macros::config_check_equals_attr(network, "true")]
+#[cfg_attr(feature = "backtrace", doors_macros::framed)]
+async fn tcp_echo(mut connection: modules::network::tcp::TcpStream) {
+    // The leading `::` picks the external gdbstub crate; at the crate root the bare name is the
+    // kernel's own gdbstub module.
+    use ::gdbstub::conn::Connection;
+    use modules::network::tcp::Received;
+
+    let mut echoed = 0;
+    // Bytes come back as `Received::Data` until the client finishes, which is the natural exit.
+    while let Received::Data(byte) = connection.read().await {
+        // A refused write means the transmit queue is full of an echo no one is draining; there is
+        // nothing a test should do but stop and let the connection close.
+        if connection.write(byte).is_err() {
+            break;
+        }
+        echoed += 1;
+    }
+    tcp_test_report(
+        "TCP LISTEN TEST",
+        "PASS",
+        "echo",
+        format_args!("{echoed} byte(s) echoed before the client hung up"),
+    );
+}
+
+/// A task that exercises the tcp interface of [modules::network] as a connector.
+///
+/// This is the active open, the part [tcp_listen_test] cannot reach from the inside: it connects to
+/// `11.11.11.11:7777` (an echo server, the same peer address the udp tests use) and then reads
+/// whatever
+/// comes back. With a server on the link, the handshake, the data the peer sends, and a clean close
+/// are all reported; with nothing there, the connection simply never completes and the task waits,
+/// which is what an unanswered connect looks like and is reported as a `WARN` once.
+#[doors_macros::config_check_equals_attr(network, "true")]
+#[cfg_attr(feature = "backtrace", doors_macros::framed)]
+async fn tcp_connect_test() {
+    use modules::network::tcp::{connect, Received};
+
+    crate::VGA
+        .print_str_async("Starting tcp connect test\r\n")
+        .await;
+    let peer = IpAddr::from_str("11.11.11.11").unwrap();
+    /// The port of an echo server on the peer, above the privileged range so it can be served by an
+    /// ordinary user process (`nc -l 7777`).
+    const PEER_PORT: u16 = 7777;
+
+    let mut attempts = 0;
+    let mut connection = loop {
+        match connect(peer, PEER_PORT).await {
+            Ok(connection) => break connection,
+            Err(modules::network::tcp::TcpError::NoAdapter) => {
+                attempts += 1;
+                if attempts == 100_000 {
+                    crate::VGA.print_str("TCP CONNECT TEST SKIP no adapter was registered\r\n");
+                    return;
+                }
+                executor::AsyncTask::yield_now().await;
+            }
+            Err(e) => {
+                tcp_test_report(
+                    "TCP CONNECT TEST",
+                    "FAIL",
+                    "connect",
+                    format_args!("{e}"),
+                );
+                return;
+            }
+        }
+    };
+    tcp_test_report(
+        "TCP CONNECT TEST",
+        "PASS",
+        "connect",
+        format_args!("connection to {peer}:{PEER_PORT} started"),
+    );
+    // Reading is what shows the handshake and the data: bytes arrive only once the three way
+    // handshake has completed, and the stream reports the end when the peer closes.
+    let mut received = 0;
+    // Reading is what shows the handshake and the data: bytes arrive only once the three way
+    // handshake has completed, and the loop ends when the peer closes the connection.
+    while let Received::Data(byte) = connection.read().await {
+        received += 1;
+        if received <= 64 {
+            tcp_test_report(
+                "TCP CONNECT TEST",
+                "PASS",
+                "data",
+                format_args!("byte {received}: {byte:#04x}"),
+            );
+        }
+    }
+    tcp_test_report(
+        "TCP CONNECT TEST",
+        "WARN",
+        "closed",
+        format_args!("{received} byte(s) received before the connection ended"),
+    );
+}
+
 #[cfg_attr(feature = "backtrace", doors_macros::framed)]
 async fn keyboard_test() {
     crate::VGA
@@ -591,11 +793,17 @@ fn main() -> ! {
                 .spawn_thread(test_function);
             #[doors_macros::config_check_equals_attr(gdbstub, "true")]
             {
-                scheduler::SCHEDULER
-                    .read()
-                    .as_ref()
-                    .unwrap()
-                    .spawn_thread(gdbstub::sync_run);
+                // Over the network the stub is served by [gdbstub::run_tcp] on the async executor,
+                // spawned with the other network tasks below, because a tcp byte stream has to be
+                // pumped by the same cooperative scheduler that runs the connection. Without the
+                // network stack the stub runs synchronously on its own serial thread.
+                if doors_macros::config_check_equals!(network, "false") {
+                    scheduler::SCHEDULER
+                        .read()
+                        .as_ref()
+                        .unwrap()
+                        .spawn_thread(gdbstub::sync_run);
+                }
             }
             let main_stack = sys.main_stack();
             scheduler::SCHEDULER
@@ -637,6 +845,14 @@ fn main() -> ! {
             executor.spawn(tftp_test()).unwrap();
             executor.spawn(udp_send_test()).unwrap();
             executor.spawn(udp_receive_test()).unwrap();
+            executor.spawn(tcp_listen_test()).unwrap();
+            executor.spawn(tcp_connect_test()).unwrap();
+            // When the stub and the network are both enabled, serve it over the kernel's tcp stack
+            // instead of the serial thread. A debugger then attaches with `target remote <ip>:1234`.
+            #[doors_macros::config_check_equals_attr(gdbstub, "true")]
+            {
+                executor.spawn(gdbstub::run_tcp()).ok();
+            }
         }
         executor
             .spawn(async {

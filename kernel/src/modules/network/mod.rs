@@ -43,6 +43,7 @@ use crate::{
 
 pub mod intel;
 mod loopback;
+pub mod tcp;
 
 /// Log a message only when extra kernel logging is enabled.
 ///
@@ -655,6 +656,19 @@ pub async fn receive_packets(
                                 continue;
                             }
                             match ipv4_packet.data {
+                                IpPacketData::Tcp(t) => {
+                                    if !tcp_checksum_valid(&ipv4_packet.header, &t) {
+                                        net_print!("Received tcp segment with a bad checksum\r\n");
+                                        continue;
+                                    }
+                                    // The four tuple that identifies which connection or listener a
+                                    // segment belongs to is built from the sender's address in the
+                                    // ipv4 header and the ports in the segment, so both are handed
+                                    // to the tcp layer together.
+                                    let source =
+                                        IpAddr::V4(Ipv4Addr::from(ipv4_packet.header.source));
+                                    tcp::dispatch(source, &t);
+                                }
                                 IpPacketData::Udp(d) => {
                                     if !udp_checksum_valid(&ipv4_packet.header, &d) {
                                         net_print!("Received udp packet with a bad checksum\r\n");
@@ -899,6 +913,62 @@ fn udp_pseudo_header_add(src: [u8; 4], dst: [u8; 4], length: usize, sum: &mut u3
     checksum_add(&(length as u16).to_be_bytes(), sum);
 }
 
+/// Compute the tcp checksum of the segment that is already inside `rp`.
+///
+/// `tcp_start` is the offset of the tcp header, and `src` and `dst` are the addresses of the ipv4
+/// header carrying it. The checksum field of the segment must be zero when this is called, so the
+/// caller writes the header first and patches the result in afterwards.
+///
+/// Unlike udp, the tcp checksum is mandatory on ipv4, so it is always sent as computed.
+fn tcp_checksum(rp: &RawEthernetPacket, tcp_start: usize, src: IpAddr, dst: IpAddr) -> u16 {
+    let segment = match rp.data.get(tcp_start..rp.length) {
+        Some(d) => d,
+        None => return 0,
+    };
+    // The pseudo header makes a segment delivered to the wrong address fail its checksum, so the
+    // addresses come from the ip header rather than from the segment itself.
+    let (src, dst) = match (v4_octets(src), v4_octets(dst)) {
+        (Some(src), Some(dst)) => (src, dst),
+        // There is no ipv6 header builder, so nothing that reaches here can be carrying a segment
+        // over ipv6.
+        _ => return 0,
+    };
+    let mut sum = 0;
+    pseudo_header_add(src, dst, 6, segment.len(), &mut sum);
+    checksum_add(segment, &mut sum);
+    checksum_finish(sum)
+}
+
+/// True when a received segment's checksum covers it and its pseudo header.
+///
+/// A tcp checksum is not optional on ipv4, so a segment whose header sums incorrectly is refused.
+/// The verification uses the raw header bytes the segment was parsed out of rather than a
+/// reconstruction, so an option block of any length is covered exactly as it arrived.
+fn tcp_checksum_valid(ip: &Ipv4PacketHeader, seg: &TcpPacket) -> bool {
+    let mut sum = 0;
+    pseudo_header_add(
+        ip.source.to_be_bytes(),
+        ip.destination.to_be_bytes(),
+        6,
+        seg.head.len() + seg.data.len(),
+        &mut sum,
+    );
+    checksum_add(seg.head, &mut sum);
+    checksum_add(seg.data, &mut sum);
+    checksum_finish(sum) == 0
+}
+
+/// Add the pseudo header that a tcp or udp checksum covers to an accumulator.
+///
+/// This is the source address, the destination address, a zero byte, the transport protocol
+/// number, and the length of the transport header and payload together.
+fn pseudo_header_add(src: [u8; 4], dst: [u8; 4], protocol: u8, length: usize, sum: &mut u32) {
+    checksum_add(&src, sum);
+    checksum_add(&dst, sum);
+    checksum_add(&[0, protocol], sum);
+    checksum_add(&(length as u16).to_be_bytes(), sum);
+}
+
 /// True when a received datagram's checksum covers it and its pseudo header.
 ///
 /// A checksum field of zero means the sender did not compute one, which is permitted on ipv4.
@@ -1073,6 +1143,7 @@ impl<'a> TryFrom<&'a [u8]> for UdpPacketReference<'a> {
 
 /// A tcp packet
 #[derive(Debug)]
+#[allow(dead_code)]
 pub struct TcpPacket<'a> {
     /// The source port
     source: u16,
@@ -1094,6 +1165,12 @@ pub struct TcpPacket<'a> {
     urgent: u16,
     /// The packet options
     options: [u32; 10],
+    /// The raw bytes of the tcp header, including the fixed part and any options.
+    ///
+    /// Not reconstructed from the parsed fields: the receive path verifies the segment checksum
+    /// against exactly these bytes, and an option block whose length is unusual has to be covered
+    /// byte for byte rather than approximated.
+    head: &'a [u8],
     /// Packet data
     data: &'a [u8],
 }
@@ -1102,6 +1179,13 @@ impl<'a> TryFrom<&'a [u8]> for TcpPacket<'a> {
     type Error = ();
     fn try_from(value: &'a [u8]) -> Result<Self, Self::Error> {
         let data_offset = *value.get(12).ok_or(())? >> 4;
+        // Five words is the fixed header, and the field is four bits wide. A segment claiming a
+        // header shorter than that cannot be sliced without running backwards, so it is refused.
+        if !(5..=15).contains(&data_offset) {
+            return Err(());
+        }
+        let head_len = data_offset as usize * 4;
+        let head = value.get(..head_len).ok_or(())?;
         let mut options: [u32; 10] = [0; 10];
         if data_offset > 5 {
             for (i, c) in value
@@ -1128,7 +1212,8 @@ impl<'a> TryFrom<&'a [u8]> for TcpPacket<'a> {
             checksum: u16::from_be_bytes(value.get(16..=17).ok_or(())?.try_into().map_err(|_| ())?),
             urgent: u16::from_be_bytes(value.get(18..=19).ok_or(())?.try_into().map_err(|_| ())?),
             options,
-            data: value.get(data_offset as usize * 4..).ok_or(())?,
+            head,
+            data: value.get(head_len..).ok_or(())?,
         })
     }
 }

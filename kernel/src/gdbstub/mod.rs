@@ -17,3 +17,9 @@ mod runner;
 /// configuration
 #[doors_macros::config_check_equals_attr(gdbstub, "true")]
 pub use runner::{run, sync_run};
+
+/// The tcp entry point for running the gdbstub, which exists only when the network stack is built
+/// as well as the stub.
+#[doors_macros::config_check_equals_attr(network, "true")]
+#[doors_macros::config_check_equals_attr(gdbstub, "true")]
+pub use runner::run_tcp;

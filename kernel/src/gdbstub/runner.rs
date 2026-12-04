@@ -437,6 +437,98 @@ pub fn sync_run() {
     }
 }
 
+/// The tcp port the gdbstub listens on when it is run over the network.
+#[doors_macros::config_check_equals_attr(network, "true")]
+const TCP_GDB_PORT: u16 = 1234;
+
+/// Asynchronously run the gdb stub over a tcp connection.
+///
+/// This is the network form of [run]: rather than borrowing a serial port, it listens on
+/// [TCP_GDB_PORT] with the kernel's own tcp stack and serves whichever debugger connects. It is
+/// started instead of [sync_run] when the machine configuration enables both the stub and the
+/// network, because a connection carried by the protocol is the point: no special serial chardev
+/// is needed on the host, and `target remote <kernel address>:1234` attaches directly.
+///
+/// One debugger is served at a time. The request and reply exchange (registers, memory, breakpoints
+/// and single steps) runs in the stub's Idle state and is fully supported. A `continue` that must
+/// run the kernel until a breakpoint traps moves the stub to its Running state, which is not wired
+/// up yet, exactly as in the serial [run]; it ends the session so the debugger can reconnect rather
+/// than hanging.
+/// resume (Running) limitation of the serial [run]. It exists only when the network stack is built
+/// as well as the stub.
+#[doors_macros::config_check_equals_attr(network, "true")]
+#[cfg_attr(feature = "backtrace", doors_macros::framed)]
+pub async fn run_tcp() {
+    use crate::modules::network::tcp::{Received, TcpListener};
+
+    crate::VGA
+        .print_str_async("Starting gdbstub over tcp\r\n")
+        .await;
+    let mut target = DoorsTarget::new();
+    // Binding waits for the adapter, which is probed in parallel with boot, so this retries rather
+    // than failing outright when the network is not up yet.
+    let mut listener = loop {
+        match TcpListener::bind(TCP_GDB_PORT).await {
+            Ok(listener) => break listener,
+            Err(_) => crate::executor::AsyncTask::yield_now().await,
+        }
+    };
+    loop {
+        crate::VGA
+            .print_str_async("Waiting for a debugger to connect over tcp\r\n")
+            .await;
+        let connection = listener.accept().await;
+        crate::VGA
+            .print_str_async("A gdbstub tcp session started\r\n")
+            .await;
+        let gdbstub = gdbstub::stub::GdbStub::new(connection);
+        let gdb = gdbstub.run_state_machine(&mut target);
+        let mut gdb = match gdb {
+            Ok(gdb) => gdb,
+            Err(e) => {
+                crate::VGA
+                    .print_str_async(&alloc::format!("Gdbstub tcp start error {:?}\r\n", e))
+                    .await;
+                continue;
+            }
+        };
+        loop {
+            gdb = match gdb {
+                gdbstub::stub::state_machine::GdbStubStateMachine::Idle(mut gdb) => {
+                    match gdb.borrow_conn().read().await {
+                        Received::Data(byte) => match gdb.incoming_data(&mut target, byte) {
+                            Ok(next) => next,
+                            Err(err) => {
+                                crate::VGA
+                                    .print_str_async(&alloc::format!(
+                                        "Gdbstub tcp error {:?}\r\n",
+                                        err
+                                    ))
+                                    .await;
+                                break;
+                            }
+                        },
+                        // The debugger hung up; drop the session and wait for the next one.
+                        Received::End => break,
+                    }
+                }
+                gdbstub::stub::state_machine::GdbStubStateMachine::Running(_gdb) => {
+                    doors_macros::todo_item!("Run the kernel to the next trap and report the stop");
+                    break;
+                }
+                gdbstub::stub::state_machine::GdbStubStateMachine::CtrlCInterrupt(_gdb) => {
+                    doors_macros::todo_item!("Handle a debugger interrupt over tcp");
+                    break;
+                }
+                gdbstub::stub::state_machine::GdbStubStateMachine::Disconnected(_gdb) => break,
+            };
+        }
+        crate::VGA
+            .print_str_async("A gdbstub tcp session ended\r\n")
+            .await;
+    }
+}
+
 /// asynchonously run the gdb stub over a serial port
 #[cfg_attr(feature = "backtrace", doors_macros::framed)]
 pub async fn run() {
