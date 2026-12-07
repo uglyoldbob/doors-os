@@ -296,7 +296,15 @@ impl Arc<HpetChannel> {
             if curval >= newval {
                 break;
             }
-            crate::scheduler::yield_task();
+            // Spin rather than call [crate::scheduler::yield_task], which was both harmful and
+            // pointless here. Pointless, because the caller [super::delay_ms_sync] holds the timer
+            // locks across this wait, so the preempt count is never zero and the handler that call
+            // invokes by hand always dismissed itself without switching anything. Harmful, because
+            // it still drove the scheduler's interrupt handler thousands of times per delay through
+            // the same timer state this loop reads: about half of all boots wedged here and never
+            // printed again, while spinning took twelve out of twelve to the network tests.
+            // Preemption itself is untouched, since it comes from the periodic tick.
+            core::hint::spin_loop();
         }
     }
 }
