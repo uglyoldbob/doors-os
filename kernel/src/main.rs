@@ -773,6 +773,8 @@ doors_macros::define_doors_test_runner!();
 fn kernel_testing_thread() {
     if DoorsTester::doors_test_main().is_err() {
         crate::VGA.print_str("At least one test failed\r\n");
+    } else {
+        crate::VGA.print_str("All kernel tests passed\r\n");
     }
 }
 
@@ -813,13 +815,6 @@ fn main() -> ! {
                 .timer_setup(main_stack.0, main_stack.1);
             crate::DEBUG_PRINT.store(true, core::sync::atomic::Ordering::SeqCst);
         }
-        if doors_macros::config_check_equals!(test, "true") {
-            scheduler::SCHEDULER
-                .read()
-                .as_ref()
-                .unwrap()
-                .spawn_thread(kernel_testing_thread);
-        }
         {
             let mut d = kernel::DISPLAYS.sync_lock();
             if d.exists(0) {
@@ -838,6 +833,14 @@ fn main() -> ! {
         }
         let mut executor = Executor::default();
         if doors_macros::config_check_equals!(test, "true") {
+            // The self-test suite runs as an async task rather than a scheduler thread. Threads are
+            // only ever switched to from the timer tick, and [Scheduler::handle_interrupt] refuses
+            // to preempt a context holding a spin lock, which is the whole time the executor is
+            // running a pass over its tasks. Any task that keeps itself runnable for a long stretch
+            // - a retransmit clock counted in raw yields, for instance - therefore starves every
+            // thread, so a suite left on a thread would never be reached. Running here puts it on
+            // the same path as every other kernel self test.
+            executor.spawn(async { kernel_testing_thread() }).unwrap();
             executor.spawn_closure_local(non_send_future()).unwrap();
         }
         #[doors_macros::config_check_equals_attr(network, "true")]
