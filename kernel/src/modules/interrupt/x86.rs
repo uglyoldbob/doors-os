@@ -390,6 +390,17 @@ impl IoApic {
                 32 + irq as u8,
                 irq,
             );
+            // The pin that the legacy irq was assumed to sit on must stop advertising the vector
+            // that the routed pin has just taken over. The initial mapping gives every pin the
+            // vector `32 + pin`, so routing the legacy irq `irq` to another pin leaves two entries
+            // claiming `32 + irq`. Entries are masked here so neither can deliver, but the
+            // controller matches an end of interrupt against the vector of every entry to decide
+            // which remote irr to clear, and with two entries sharing a vector the acknowledgement
+            // of one line clears the other as well, discarding an event that arrived on it.
+            //
+            // Vector 0 is the one value an end of interrupt can never name, because the local apic
+            // refuses to put a vector below 16 in service.
+            self.map_irq(InterruptMode::Physical { processors: 0 }, irq, 0, irq);
         }
     }
 

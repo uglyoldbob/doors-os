@@ -2,7 +2,9 @@
 
 /// A soft irq for x86 or x64
 pub struct SoftIrq {
-    /// The irq number as it exists in the idt
+    /// The idt vector the interrupt is raised on. Software interrupts have their own range of
+    /// vectors, distinct from the `32 + irq` that hardware is delivered on, so that they can be
+    /// dispatched without acknowledging a controller that never raised them.
     pub irq: u8,
 }
 

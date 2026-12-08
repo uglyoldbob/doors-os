@@ -174,6 +174,20 @@ pub extern "x86-interrupt" fn generic_irq<const T: u8>(_: u32) {
     finish_irq(T);
 }
 
+/// The entry point for a software interrupt raised by an `int` instruction.
+///
+/// This is [generic_irq] without the end of interrupt. The vector was not raised by the interrupt
+/// controller, so there is nothing to acknowledge, and writing one anyway would retire whichever
+/// hardware interrupt really is in service at the time.
+pub extern "x86-interrupt" fn generic_soft_irq<const T: u8>(_: u32) {
+    let handle = super::SOFT_IRQ_HANDLERS[T as usize].sync_lock();
+    let h3 = unsafe { handle.unsafe_destroy() };
+    let h3 = unsafe { h3.as_mut().unwrap() };
+    if let Some(h2) = h3 {
+        h2();
+    }
+}
+
 #[repr(align(16))]
 #[derive(Copy, Clone)]
 #[allow(unused)]
@@ -383,13 +397,17 @@ impl crate::kernel::SystemTrait for LockedArc<X86System<'_>> {
         &self,
         h: F,
     ) -> Option<kernel::SoftwareInterrupt> {
-        for i in (0..224).rev() {
-            let mut handle = super::IRQ_HANDLERS[i as usize].sync_lock();
+        for i in (0..super::SOFT_IRQ_COUNT).rev() {
+            let mut handle = super::SOFT_IRQ_HANDLERS[i].sync_lock();
             if handle.is_none() {
                 let h = Box::new(h);
                 *handle = Some(h);
+                // The idt dispatches on the vector, so the handle carries the vector rather than
+                // the index of its slot in the table.
                 return Some(kernel::SoftwareInterrupt::X86_32(
-                    crate::kernel::x86::SoftIrq { irq: i },
+                    crate::kernel::x86::SoftIrq {
+                        irq: super::SOFT_IRQ_BASE + i as u8,
+                    },
                 ));
             }
         }
@@ -759,6 +777,22 @@ pub extern "C" fn start32() -> ! {
             idt.set_handler_without_arg(0x2d, generic_irq::<13>);
             idt.set_handler_without_arg(0x2e, generic_irq::<14>);
             idt.set_handler_without_arg(0x2f, generic_irq::<15>);
+            idt.set_handler_without_arg(0xf0, generic_soft_irq::<0>);
+            idt.set_handler_without_arg(0xf1, generic_soft_irq::<1>);
+            idt.set_handler_without_arg(0xf2, generic_soft_irq::<2>);
+            idt.set_handler_without_arg(0xf3, generic_soft_irq::<3>);
+            idt.set_handler_without_arg(0xf4, generic_soft_irq::<4>);
+            idt.set_handler_without_arg(0xf5, generic_soft_irq::<5>);
+            idt.set_handler_without_arg(0xf6, generic_soft_irq::<6>);
+            idt.set_handler_without_arg(0xf7, generic_soft_irq::<7>);
+            idt.set_handler_without_arg(0xf8, generic_soft_irq::<8>);
+            idt.set_handler_without_arg(0xf9, generic_soft_irq::<9>);
+            idt.set_handler_without_arg(0xfa, generic_soft_irq::<10>);
+            idt.set_handler_without_arg(0xfb, generic_soft_irq::<11>);
+            idt.set_handler_without_arg(0xfc, generic_soft_irq::<12>);
+            idt.set_handler_without_arg(0xfd, generic_soft_irq::<13>);
+            idt.set_handler_without_arg(0xfe, generic_soft_irq::<14>);
+            idt.set_handler_without_arg(0xff, generic_soft_irq::<15>);
         }
     }
 

@@ -40,7 +40,6 @@ impl PitInner {
             handler0: super::TimerCallback2WithUsage::None,
             sint: None,
         };
-        s.sint = crate::SYSTEM.read().get_software_interrupt(|| loop {});
         s.command.port_write(0);
         s.chan0.port_write(255);
         s.chan0.port_write(255);
@@ -93,6 +92,21 @@ impl Pit {
         crate::VGA.print_str("DISABLING PIT IRQ\r\n");
         unsafe { crate::SYSTEM.read().unregister_irq_handler(0) };
     }
+
+    /// Run whatever is waiting on a tick.
+    ///
+    /// The callback is taken out of the guard and called after the guard is released: the
+    /// scheduler's callback ends in a context switch that does not return here, and holding the
+    /// guard across it would keep the pit locked for whoever resumes.
+    fn tick(inner: &Arc<IrqGuarded<PitInner>>) {
+        let handler = {
+            let mut this = inner.interrupt_access();
+            this.handler0.take()
+        };
+        if let Some(handler) = handler {
+            handler();
+        }
+    }
 }
 
 impl Drop for Pit {
@@ -105,9 +119,22 @@ impl Default for Pit {
     fn default() -> Self {
         let p = PitInner::new().unwrap();
         let com = IrqGuardedInner::new(IrqNumbers::Only1(0), false, true, |_| {}, |_| {});
-        Self {
-            i: Some(Arc::new(IrqGuarded::new(p, &com))),
-        }
+        let i = Arc::new(IrqGuarded::new(p, &com));
+        // The software interrupt exists so that `manually_trigger` can raise a tick without waiting
+        // for one, which means it has to run the body of a real tick rather than a stub. It is
+        // allocated here instead of in [PitInner::new] because the handler has to reach the guard
+        // that owns the inner state, and it is allocated before that guard is taken so that the
+        // system lock is never acquired underneath it. The reference is weak so that a pit that
+        // has been replaced (the hpet takes over its slot when one is present) does not stay alive
+        // just because the handler table can still name it.
+        let i2 = Arc::downgrade(&i);
+        let sint = crate::SYSTEM.read().get_software_interrupt(move || {
+            if let Some(inner) = i2.upgrade() {
+                Pit::tick(&inner);
+            }
+        });
+        i.sync_access().sint = sint;
+        Self { i: Some(i) }
     }
 }
 

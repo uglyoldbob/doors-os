@@ -138,6 +138,20 @@ pub extern "x86-interrupt" fn generic_irq<const T: u8>(_isf: InterruptStackFrame
     finish_irq(T);
 }
 
+/// The entry point for a software interrupt raised by an `int` instruction.
+///
+/// This is [generic_irq] without the end of interrupt. The vector was not raised by the interrupt
+/// controller, so there is nothing to acknowledge, and writing one anyway would retire whichever
+/// hardware interrupt really is in service at the time.
+pub extern "x86-interrupt" fn generic_soft_irq<const T: u8>(_isf: InterruptStackFrame) {
+    let handle = super::SOFT_IRQ_HANDLERS[T as usize].sync_lock();
+    let h3 = unsafe { handle.unsafe_destroy() };
+    let h3 = unsafe { h3.as_mut().unwrap() };
+    if let Some(h2) = h3 {
+        h2();
+    }
+}
+
 /// The general protection fault handler
 extern "x86-interrupt" fn general_protection_handler(isf: InterruptStackFrame, c: u64) {
     crate::VGA.stop_async();
@@ -576,13 +590,17 @@ impl crate::kernel::SystemTrait for LockedArc<X86System<'_>> {
         &self,
         h: F,
     ) -> Option<kernel::SoftwareInterrupt> {
-        for i in (0..224).rev() {
-            let mut handle = super::IRQ_HANDLERS[i as usize].sync_lock();
+        for i in (0..super::SOFT_IRQ_COUNT).rev() {
+            let mut handle = super::SOFT_IRQ_HANDLERS[i].sync_lock();
             if handle.is_none() {
                 let h = Box::new(h);
                 *handle = Some(h);
+                // The idt dispatches on the vector, so the handle carries the vector rather than
+                // the index of its slot in the table.
                 return Some(kernel::SoftwareInterrupt::X86_64(
-                    crate::kernel::x86::SoftIrq { irq: i },
+                    crate::kernel::x86::SoftIrq {
+                        irq: super::SOFT_IRQ_BASE + i as u8,
+                    },
                 ));
             }
         }
@@ -1214,22 +1232,22 @@ pub extern "C" fn start64() -> ! {
             idt[0xed].set_handler_fn(generic_irq::<205>);
             idt[0xee].set_handler_fn(generic_irq::<206>);
             idt[0xef].set_handler_fn(generic_irq::<207>);
-            idt[0xf0].set_handler_fn(generic_irq::<208>);
-            idt[0xf1].set_handler_fn(generic_irq::<209>);
-            idt[0xf2].set_handler_fn(generic_irq::<210>);
-            idt[0xf3].set_handler_fn(generic_irq::<211>);
-            idt[0xf4].set_handler_fn(generic_irq::<212>);
-            idt[0xf5].set_handler_fn(generic_irq::<213>);
-            idt[0xf6].set_handler_fn(generic_irq::<214>);
-            idt[0xf7].set_handler_fn(generic_irq::<215>);
-            idt[0xf8].set_handler_fn(generic_irq::<216>);
-            idt[0xf9].set_handler_fn(generic_irq::<217>);
-            idt[0xfa].set_handler_fn(generic_irq::<218>);
-            idt[0xfb].set_handler_fn(generic_irq::<219>);
-            idt[0xfc].set_handler_fn(generic_irq::<220>);
-            idt[0xfd].set_handler_fn(generic_irq::<221>);
-            idt[0xfe].set_handler_fn(generic_irq::<222>);
-            idt[0xff].set_handler_fn(generic_irq::<223>);
+            idt[0xf0].set_handler_fn(generic_soft_irq::<0>);
+            idt[0xf1].set_handler_fn(generic_soft_irq::<1>);
+            idt[0xf2].set_handler_fn(generic_soft_irq::<2>);
+            idt[0xf3].set_handler_fn(generic_soft_irq::<3>);
+            idt[0xf4].set_handler_fn(generic_soft_irq::<4>);
+            idt[0xf5].set_handler_fn(generic_soft_irq::<5>);
+            idt[0xf6].set_handler_fn(generic_soft_irq::<6>);
+            idt[0xf7].set_handler_fn(generic_soft_irq::<7>);
+            idt[0xf8].set_handler_fn(generic_soft_irq::<8>);
+            idt[0xf9].set_handler_fn(generic_soft_irq::<9>);
+            idt[0xfa].set_handler_fn(generic_soft_irq::<10>);
+            idt[0xfb].set_handler_fn(generic_soft_irq::<11>);
+            idt[0xfc].set_handler_fn(generic_soft_irq::<12>);
+            idt[0xfd].set_handler_fn(generic_soft_irq::<13>);
+            idt[0xfe].set_handler_fn(generic_soft_irq::<14>);
+            idt[0xff].set_handler_fn(generic_soft_irq::<15>);
         }
     }
 

@@ -31,6 +31,25 @@ type Handler = dyn FnMut() + Send + Sync;
 /// The irq handlers registered by the system
 static IRQ_HANDLERS: [Locked<Option<Box<Handler>>>; 256] = [const { Locked::new(None) }; 256];
 
+/// The first idt vector handed out to a software interrupt.
+///
+/// A hardware interrupt is delivered on `32 + the pin it arrives on`, and the ioapic entries are
+/// mapped that way, so no device can be routed into this range. Software interrupts need their
+/// own vectors because they need their own entry point: an `int` instruction is not raised by the
+/// interrupt controller, so the end of interrupt that closes a hardware interrupt has to be
+/// skipped (see `boot::generic_soft_irq`).
+pub const SOFT_IRQ_BASE: u8 = 0xf0;
+
+/// The number of software interrupts that can be handed out.
+pub const SOFT_IRQ_COUNT: usize = 16;
+
+/// The software interrupt handlers, indexed by the vector minus [SOFT_IRQ_BASE].
+///
+/// These are deliberately not slots of [IRQ_HANDLERS]: a software interrupt does not belong to an
+/// irq line, and claiming one would keep a driver from ever registering that line.
+static SOFT_IRQ_HANDLERS: [Locked<Option<Box<Handler>>>; SOFT_IRQ_COUNT] =
+    [const { Locked::new(None) }; SOFT_IRQ_COUNT];
+
 /// The exception handlers registered by the system
 static EXCEPTION_HANDLERS: [Locked<Option<Box<Handler>>>; 32] = [const { Locked::new(None) }; 32];
 
