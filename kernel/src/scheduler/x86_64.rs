@@ -279,11 +279,30 @@ impl Stack {
     }
 }
 
+/// Acknowledges the tick at the interrupt controller on the way into a task.
+///
+/// Every switch out of a task happens inside the scheduling tick's handler
+/// ([super::Scheduler::handle_interrupt]), which leaves the interrupt by restoring another
+/// context rather than by returning, so the `finish_irq` at the tail of the irq handler is never
+/// reached. A task that an earlier tick switched out performs that acknowledgement when it is
+/// resumed, because its saved stack pointer still points into the middle of the handler, but a
+/// task entering for the first time ends its way here instead, and without this call the
+/// controller is left holding the tick in service. On the local apic that raises the processor
+/// priority to the timer's class, which stops the tick and everything else in vectors 32 through
+/// 39 until an unrelated device acknowledges the stale interrupt by accident.
+extern "C" fn end_of_interrupt() {
+    crate::boot::x86::boot::finish_irq(super::TICK_IRQ);
+}
+
 /// The finishing function for irq handlers
 #[unsafe(naked)]
 pub(crate) unsafe extern "C" fn irq_finisher(irqnum: u8) -> ! {
     naked_asm!(
         "\
+        mov rbp, rsp;\
+        and rsp, -16;\
+        call {end_of_interrupt};\
+        mov rsp, rbp;\
         add rsp, 8;\
         pop rax;\
         pop rcx;\
@@ -295,8 +314,9 @@ pub(crate) unsafe extern "C" fn irq_finisher(irqnum: u8) -> ! {
         pop r10;\
         pop r11;\
         pop rbp;\
-        iretq;"
-    );
+        iretq",
+        end_of_interrupt = sym end_of_interrupt
+    )
 }
 
 doors_macros::todo_item!("Get rid of this function and merge functionality into irq_finisher");

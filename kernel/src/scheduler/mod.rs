@@ -188,11 +188,20 @@ pub struct Scheduler {
     i: Arc<SchedulerProtected>,
 }
 
+/// The legacy irq number the scheduling tick arrives on.
+///
+/// The x86 machines take their tick from the timer wired to the legacy timer line, which is also
+/// the line the scheduler's guards mask. It is the line that a tick has to name when it
+/// acknowledges itself at the interrupt controller, because the acknowledgement cannot always be
+/// made by the tick handler's own epilogue (see `irq_finisher`).
+#[cfg(not(target_arch = "arm"))]
+pub(crate) const TICK_IRQ: u8 = 0;
+
 impl Scheduler {
     /// Construct a new scheduler
     pub fn new(id: TaskId) -> Self {
         #[cfg(not(target_arch = "arm"))]
-        let com = IrqGuardedInner::new(IrqNumbers::Only1(0), false, true, |_| {}, |_| {});
+        let com = IrqGuardedInner::new(IrqNumbers::Only1(TICK_IRQ), false, true, |_| {}, |_| {});
         // On arm the scheduling tick arrives on a real nvic line that the legacy irq 0 trick
         // cannot mask, so all interrupts must be disabled to guard the scheduler instead.
         #[cfg(target_arch = "arm")]
