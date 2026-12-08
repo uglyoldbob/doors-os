@@ -262,7 +262,10 @@ impl MemoryOrIo {
         }
         let mut buffer = [0u32; 32];
         for (i, b) in buffer.iter_mut().enumerate() {
-            *b = self.read(i as u16);
+            // The register file is addressed in 4 byte units; reading at the loop index itself
+            // asks for unaligned 32 bit accesses, which the device answers with a blend of two
+            // adjacent registers.
+            *b = self.read((i * 4) as u16);
         }
         crate::modules::video::hex_dump_generic_async(&buffer, true, false).await;
     }
@@ -809,6 +812,11 @@ bitflags::bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     struct RctrlFlags: u32 {
         /// Receiver enable. After disabling the receiver, reset the receiver before enabling it.
+        ///
+        /// Bit 1, not bit 0: RCTL bit 0 is reserved and the enable is bit 1 (8254x Software
+        /// Developer's Manual, section 13.4.22, Table 13-67). Intel's own driver headers and the
+        /// QEMU e1000 model both test `RCTL & 0x2`, so an enable written to bit 0 leaves the
+        /// receiver permanently off. Do not "correct" this to bit 0.
         const EN = 1<<1;
         /// Store bad packets. Store bad packets (crc error, symbol error, sequence error, length error, alignment error, short packets, carrier extension or RX_ERR) that pass the filter function.
         const SBP = 1<<2;
@@ -868,8 +876,15 @@ bitflags::bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     struct TctrlFlags: u32 {
         /// Transmit enable. After disabling, the transmitter should be reset before enabling.
+        ///
+        /// Bit 1, not bit 0: TCTL bit 0 is reserved and the enable is bit 1 (8254x Software
+        /// Developer's Manual, section 13.4.33, Table 13-76). QEMU's `start_xmit` returns early
+        /// unless `TCTL & 0x2`, which makes every transmit time out with nothing on the wire. Do
+        /// not "correct" this to bit 0.
         const EN = 1<<1;
         /// pad short packets enable. Makes short packets 64 bytes long by padding with data bytes, otherwise the minimum packet length is 32 bytes. Not the same as minimum collision distance.
+        ///
+        /// Bit 3, as in the datasheet table above; bit 2 is reserved and reads as zero.
         const PSP = 1<<3;
         /// software XOFF transmission. schedules the transmission of an XOFF (puase) frame using the current value of the PAUSe timer (FCTTV.TTV)
         const SWXOFF = 1<<22;
@@ -1504,6 +1519,9 @@ impl IntelPro1000Device {
     /// receiver unconfigured. No two guards are held at once here: the interrupt handler takes
     /// `bar0` before `rxbufs`, and doing register programming before taking the ring lock keeps
     /// the asynchronous side from ever inverting that order.
+    ///
+    /// The receiver itself is left switched off. [Self::enable_receiver] turns it on, once the
+    /// interrupt handler and the interrupt line are both standing.
     #[cfg_attr(feature = "backtrace", doors_macros::framed)]
     async fn init_rx(&mut self, mac: &MacAddress) -> Result<(), core::alloc::AllocError> {
         let rxbuf = RxBuffers::new(RX_DESC_COUNT)?;
@@ -1544,6 +1562,23 @@ impl IntelPro1000Device {
             IntelPro1000Registers::RxDescTail as u16,
             rxbuf.count() as u32 - 1,
         );
+        drop(bar0);
+
+        let mut rxbufs = self.internal.rxbufs.access().await;
+        rxbufs.replace((rxbuf, 0));
+        Ok(())
+    }
+
+    /// Switch the receiver on.
+    ///
+    /// This is deliberately not part of laying out the ring: with the receiver enabled the
+    /// controller is entitled to report a cause at any moment, so the handler, the interrupt mask
+    /// and an unmasked interrupt line all have to exist first. Enabling it early hands a receive
+    /// interrupt to a vector nothing serves, and lets a cause be acknowledged and dropped by
+    /// anything that reads the cause register during setup.
+    #[cfg_attr(feature = "backtrace", doors_macros::framed)]
+    async fn enable_receiver(&mut self) {
+        let mut bar0 = self.internal.bar0.access().await;
         // SECRC strips the frame checksum so that the length reported for a packet is the length
         // of the ethernet frame. MPE accepts all multicast packets; a multicast table hash filter
         // would be the more selective replacement.
@@ -1558,11 +1593,12 @@ impl IntelPro1000Device {
                 | RctrlFlags::RDMTS_HALF
                 | RctrlFlags::MO_36,
         );
-        drop(bar0);
-
-        let mut rxbufs = self.internal.rxbufs.access().await;
-        rxbufs.replace((rxbuf, 0));
-        Ok(())
+        // Offer the whole ring again now that the receiver is running, in case the controller
+        // sampled the tail pointer while it was still switched off.
+        bar0.write(
+            IntelPro1000Registers::RxDescTail as u16,
+            RX_DESC_COUNT as u32 - 1,
+        );
     }
 
     /// Initialize the tx buffers for the device
@@ -1968,7 +2004,9 @@ impl PciFunctionDriverTrait for IntelPro1000 {
             .await;
         // The datasheet order: reset, general configuration, then the transmit and receive
         // configuration, and only then interrupts. Configuring the device while its interrupts are
-        // live only gives the handler work to do on half configured rings.
+        // live only gives the handler work to do on half configured rings. The one departure from
+        // that ordering is the receiver enable itself, which waits until the interrupt path exists;
+        // see [IntelPro1000Device::enable_receiver].
         d.reset().await;
         d.general_config().await;
         crate::VGA
@@ -2003,6 +2041,10 @@ impl PciFunctionDriverTrait for IntelPro1000 {
         // the guard of the caller would otherwise be held across every await in there.
         let sys = crate::SYSTEM.read().clone();
         d.enable_interrupts(&sys, irqnum).await;
+        // The receiver comes on as soon as the interrupt path exists: the handler is registered,
+        // the mask is programmed and the line is unmasked, so the device can never raise a receive
+        // cause into a vector nothing serves. See [IntelPro1000Device::enable_receiver].
+        d.enable_receiver().await;
         if crate::DEBUG_PRINT.load(Ordering::SeqCst) {
             let bar0 = d.internal.bar0.access().await;
             bar0.hex_dump().await;
