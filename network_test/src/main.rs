@@ -1225,6 +1225,13 @@ fn main() -> ExitCode {
         Err(e) => return fail(&format!("bad --my-mac: {e}")),
     };
 
+    // A file analysis reads no interface, so it must not be gated behind the device list:
+    // enumerating devices opens a raw socket and needs root or CAP_NET_RAW, which --file exists
+    // to avoid.
+    if let Some(path) = args.file.clone() {
+        return analyse_file(&path, &args, &my_mac, &kernel_ip, &peer_ip);
+    }
+
     let devices = match pcap::Device::list() {
         Ok(d) => d,
         Err(e) => {
@@ -1233,10 +1240,6 @@ fn main() -> ExitCode {
             ))
         }
     };
-
-    if let Some(path) = args.file.clone() {
-        return analyse_file(&path, &args, &my_mac, &kernel_ip, &peer_ip);
-    }
 
     let Some(name) = args.name.clone() else {
         println!("No --name given, interfaces on this machine:");
