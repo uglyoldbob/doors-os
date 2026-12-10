@@ -137,6 +137,14 @@ impl<'a> AsyncTask<'a> {
 /// Convenience type for the storage and processing of task ids in a task list.
 type TaskListType<T> = crossbeam::queue::ArrayQueue<T>;
 
+/// How many wake-ups were discarded because the run queue was full.
+///
+/// A discarded wake-up is a task that is never polled again: nothing re-raises it, because the
+/// event it was waiting for has already been taken. There is nothing a waker can do about it, so
+/// the number exists to be read when a task has gone missing: the queue is sized far above the
+/// number of tasks that can exist, and a count that stays at zero says a stall was not this.
+pub static WAKE_DROPPED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 /// A waker for a task in a task list
 struct TaskListWaker {
     /// The task id of the task to wake
@@ -152,9 +160,10 @@ impl TaskListWaker {
     }
 
     /// wakeup the task.
-    /// TODO handle error for the push?
     fn wake_task(&self) {
-        let _ = self.tasks.push(self.id);
+        if self.tasks.push(self.id).is_err() {
+            WAKE_DROPPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -176,8 +185,14 @@ pub struct TaskList {
 
 impl Default for TaskList {
     fn default() -> Self {
+        // The queue has to hold every wake-up raised between two polls of the executor, and a push
+        // that fails is a wake-up that is lost for good: nothing re-raises it, and on a single
+        // processor the executor is preempted rather than running alongside the interrupt that
+        // found no room, so it cannot drain itself out of the problem. A task left off the list
+        // never runs again, which for the network receive task looks exactly like a dead peer, so
+        // the capacity is set far above the number of tasks that can exist.
         Self {
-            tasks: alloc::sync::Arc::new(TaskListType::new(100)),
+            tasks: alloc::sync::Arc::new(TaskListType::new(1024)),
         }
     }
 }
@@ -220,7 +235,12 @@ impl TaskList {
     ) {
         if let Some(taskid) = self.tasks.pop() {
             let task = all_tasks.get_mut(&taskid);
-            if let Some(task) = task {
+            let Some(task) = task else {
+                // The wake-up named a task that has since finished. There is nothing to poll and
+                // nothing to recover: the waker that raised it belongs to work already abandoned.
+                return;
+            };
+            {
                 let waker = wakers
                     .entry(taskid)
                     .or_insert_with(|| TaskListWaker::new_waker(taskid, self.tasks.clone()));

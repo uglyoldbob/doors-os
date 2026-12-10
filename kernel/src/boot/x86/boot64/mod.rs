@@ -115,11 +115,28 @@ extern "x86-interrupt" fn breakpoint_exception(_isf: InterruptStackFrame) {
 }
 
 /// The ending portion of an irq handler
+///
+/// The acknowledgement runs with maskable interrupts switched off, which is not a detail. Everything
+/// it takes is a spin lock - the controller behind a reader/writer lock, and the local apic's
+/// registers behind a guard - and neither is reentrant, so an interrupt that arrives between taking
+/// one and releasing it spins forever on a holder that cannot run until the new handler returns.
+///
+/// And this function really can run with interrupts on. A context switch saves nothing but the stack
+/// pointer ([`crate::scheduler::x86_64::Context`]), so a task that a tick switched out in the middle
+/// of this handler - the tick's own acknowledgement is deferred until it is resumed, because the
+/// switch leaves the handler through another context rather than through a return - continues from
+/// wherever it stopped with the interrupt flag of whatever yielded to it. Yielding a task is ordinary
+/// task context, with interrupts enabled. Without the mask below, a tick that lands inside the
+/// resumed acknowledgement wedges the machine permanently and silently: the cpu sits in the end of
+/// interrupt spin loop, and because the lock it waits for is held by the code it interrupted, nothing
+/// is ever coming to release it.
 pub fn finish_irq(irqnum: u8) {
-    let p = crate::kernel::INTERRUPT_CONTROLLER.read();
-    if let Some(p) = p.as_ref() {
-        p.end_of_interrupt(irqnum)
-    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let p = crate::kernel::INTERRUPT_CONTROLLER.read();
+        if let Some(p) = p.as_ref() {
+            p.end_of_interrupt(irqnum)
+        }
+    });
 }
 
 /// The generic irq handler

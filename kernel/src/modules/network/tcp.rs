@@ -29,7 +29,8 @@ use futures::{Stream, StreamExt};
 use crate::{new_stream, AsyncLockedArc, StreamReader, StreamWriter};
 
 use super::{
-    default_ethernet, EthernetLayer, Ip4Layer, RawEthernetPacket, TcpPacket, MY_IPV4_OCTETS,
+    deadline_after_ms, default_ethernet, reached, EthernetLayer, Ip4Layer, RawEthernetPacket,
+    TcpPacket, MY_IPV4_OCTETS,
 };
 
 /// One received byte, or the end of the connection.
@@ -68,9 +69,15 @@ const RECEIVE_QUEUE_SIZE: usize = 32768;
 const ADVERTISED_WINDOW: u16 = RECEIVE_QUEUE_SIZE as u16;
 /// The size of the queue of connections waiting to be accepted.
 const ACCEPT_QUEUE_SIZE: usize = 8;
-/// Yields spent waiting for an acknowledgement before retransmitting, counted like the arp code
-/// rather than by a timer.
-const RTO_YIELDS: u32 = 200_000;
+/// Milliseconds an unacknowledged segment waits for an answer before it is retransmitted.
+///
+/// Measured against a counter rather than counted in scheduler yields, for the reason given on the
+/// arp wait in the parent module: a yield count lasts however long the other tasks happen to be
+/// busy, so on a quiet machine the retransmission clock that used to be counted this way fired
+/// every few hundred microseconds and spent all eight retries before a peer could notice the
+/// segment at all. Where a machine offers no counter, [reached] falls back to a yield count, which
+/// errs towards retrying sooner.
+const RTO_MS: u64 = 200;
 /// Times an unacknowledged segment is retransmitted before the connection is dropped.
 const MAX_RETRIES: u32 = 8;
 /// The first ephemeral local port for an active open.
@@ -160,7 +167,11 @@ pub(crate) fn dispatch(source: IpAddr, seg: &TcpPacket) {
         return;
     }
     if seg.flags & SYN != 0 && seg.flags & ACK == 0 {
-        if let Some(queue) = TCP_LISTENERS.sync_lock().get(&segment.destination_port).cloned() {
+        if let Some(queue) = TCP_LISTENERS
+            .sync_lock()
+            .get(&segment.destination_port)
+            .cloned()
+        {
             let _ = queue.try_write(segment);
         }
     }
@@ -393,34 +404,56 @@ async fn connect_task(p: ConnectParams) {
         fin_sent: false,
         finished: false,
     };
-    // Send the synchronize that opens the connection.
+    // Send the synchronize that opens the connection, then repeat it on a clock until the peer
+    // answers, exactly as `established` repeats data segments.
+    //
+    // Sending it once and then parking is not enough. The first synchronize is normally built
+    // before the peer's link address is known, because the arp answer is only recorded some time
+    // after the requests for it were made, so the one segment that would open the connection is
+    // dropped by the ip layer and the wait below would never end: `connect` had already handed back
+    // a stream, so nothing ever learned that the handshake had died. Retrying also covers the
+    // ordinary reason a retransmission clock exists, which is a synchronize that was lost on the
+    // wire.
     flow.transmit(SYN, iss, true, &[]).await;
     // Wait for a synchronize acknowledgement: it carries the peer's initial number, which sets the
     // first number we acknowledge, and its own synchronize has been seen.
+    let mut spins = 0;
+    let mut deadline = deadline_after_ms(RTO_MS);
+    let mut retries = 0;
     loop {
         if !flow.owner.alive.load(Ordering::SeqCst) {
             finish(&mut flow);
             return;
         }
-        let seg = match flow.owner.segment_reader.next().await {
-            Some(seg) => seg,
-            None => {
+        // Taken without waiting, so that the clock below keeps running while nothing arrives.
+        if let Some(seg) = flow.owner.segment_reader.get_next() {
+            if seg.flags & RST != 0 {
                 finish(&mut flow);
                 return;
             }
-        };
-        if seg.flags & RST != 0 {
-            finish(&mut flow);
-            return;
-        }
-        if seg.flags & (SYN | ACK) == (SYN | ACK) {
-            flow.rcv_nxt = seg.sequence.wrapping_add(1);
-            flow.peer_window = seg.window;
-            if seg.ack.wrapping_sub(iss) >= 1 {
-                flow.snd_una = seg.ack;
+            if seg.flags & (SYN | ACK) == (SYN | ACK) {
+                flow.rcv_nxt = seg.sequence.wrapping_add(1);
+                flow.peer_window = seg.window;
+                if seg.ack.wrapping_sub(iss) >= 1 {
+                    flow.snd_una = seg.ack;
+                }
+                break;
             }
-            break;
         }
+        spins += 1;
+        if reached(deadline, spins) {
+            spins = 0;
+            deadline = deadline_after_ms(RTO_MS);
+            retries += 1;
+            if retries > MAX_RETRIES {
+                // Nobody is answering. Close the connection so that the reader finds a finished
+                // stream rather than waiting forever on a handshake that is not going to happen.
+                finish(&mut flow);
+                return;
+            }
+            flow.transmit(SYN, iss, true, &[]).await;
+        }
+        crate::executor::AsyncTask::yield_now().await;
     }
     flow.transmit(ACK, flow.snd_next, false, &[]).await;
     established(&mut flow).await;
@@ -626,7 +659,12 @@ impl Flow {
             if seg.sequence == self.rcv_nxt {
                 let mut delivered = 0usize;
                 for &byte in seg.payload.iter() {
-                    if self.owner.received_writer.try_write(Received::Data(byte)).is_err() {
+                    if self
+                        .owner
+                        .received_writer
+                        .try_write(Received::Data(byte))
+                        .is_err()
+                    {
                         break;
                     }
                     delivered += 1;
@@ -802,6 +840,7 @@ async fn established(flow: &mut Flow) {
         // is the only time the connection is not parked, so the retransmit clock is counted here.
         if let Some((seq, payload)) = flow.in_flight.clone() {
             let mut spins = 0;
+            let mut deadline = deadline_after_ms(RTO_MS);
             loop {
                 if let Some(seg) = flow.owner.segment_reader.get_next() {
                     flow.handle(&seg).await;
@@ -817,8 +856,9 @@ async fn established(flow: &mut Flow) {
                     return;
                 }
                 spins += 1;
-                if spins >= RTO_YIELDS {
+                if reached(deadline, spins) {
                     spins = 0;
+                    deadline = deadline_after_ms(RTO_MS);
                     retries += 1;
                     if retries > MAX_RETRIES {
                         flow.finished = true;
@@ -1023,7 +1063,10 @@ fn tcp_ack_advance_test() -> Result<(), ()> {
     // One already covered (zero distance) does not.
     assert!(!ack_advances(0, outstanding));
     // One past what was sent does not.
-    assert!(!ack_advances((iss + 600).wrapping_sub(snd_una), outstanding));
+    assert!(!ack_advances(
+        (iss + 600).wrapping_sub(snd_una),
+        outstanding
+    ));
     // A segment is cleared once its last byte is acknowledged, and not before.
     assert!(in_flight_acked(iss + 200, iss + 100, 100));
     assert!(!in_flight_acked(iss + 199, iss + 100, 100));

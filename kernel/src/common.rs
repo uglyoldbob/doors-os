@@ -328,16 +328,38 @@ impl<'a, A> core::future::Future for AsyncLockedMutexGuardFuture<'a, A> {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::SeqCst)
             .is_ok()
         {
-            core::task::Poll::Ready(AsyncLockedMutexGuard {
+            return core::task::Poll::Ready(AsyncLockedMutexGuard {
                 lock: &self.inner.lock,
                 data: unsafe { &mut *self.inner.data.get() },
                 wakers: self.inner.wakers.clone(),
                 sync: false,
-            })
-        } else {
-            let _ = self.inner.wakers.push(cx.waker().clone());
-            core::task::Poll::Pending
+            });
         }
+        // Register before looking at the lock a second time.
+        //
+        // The release path clears the lock and then empties the waker queue, so a waiter that
+        // failed the acquire and registered afterwards could have its waker left in the queue by a
+        // release that had already looked. Nothing is then obliged to empty the queue again: the
+        // lock is free, the waiter is asleep, and if no other task happens to take the lock the
+        // waiter never runs. On the console lock that strands whichever tasks were printing, which
+        // stops the network receive loop along with them while the rest of the machine carries on.
+        // Registered first, one of the two orders always holds: either the release sees this waker,
+        // or the acquire below sees the lock the release just freed.
+        register_waker(&self.inner.wakers, cx.waker());
+        if self
+            .inner
+            .lock
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::SeqCst)
+            .is_ok()
+        {
+            return core::task::Poll::Ready(AsyncLockedMutexGuard {
+                lock: &self.inner.lock,
+                data: unsafe { &mut *self.inner.data.get() },
+                wakers: self.inner.wakers.clone(),
+                sync: false,
+            });
+        }
+        core::task::Poll::Pending
     }
 }
 
@@ -1126,28 +1148,50 @@ impl<T> IrqStreamReader<T> {
     }
 }
 
+/// Register `waker` with `queue`, waking rather than discarding anything displaced to make room.
+///
+/// A waiter is polled repeatedly - being woken is how it comes back to look again - so an entry is
+/// already in the queue for it most of the time, and a displaced entry that would wake the same task
+/// as the one being added is not something owed a wakeup: the copies still in the queue cover it.
+/// Waking it instead makes the queue feed itself: registering wakes a waiter, which registers, which
+/// displaces and wakes, at the speed of the executor rather than the speed of the events. The run
+/// queue fills, its pushes start failing, and a failed push is a wake-up lost for good - which
+/// strands whichever task was waiting for it.
+fn register_waker(
+    queue: &crossbeam::queue::ArrayQueue<futures::task::Waker>,
+    waker: &futures::task::Waker,
+) {
+    if queue.push(waker.clone()).is_err() {
+        if let Some(old) = queue.pop() {
+            if !old.will_wake(waker) {
+                old.wake();
+            }
+        }
+        let _ = queue.push(waker.clone());
+    }
+}
+
 impl<T> futures::Stream for &IrqStreamReader<T> {
     type Item = T;
     fn poll_next(
         self: core::pin::Pin<&mut Self>,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Option<Self::Item>> {
-        let a = self.queue.access().pop();
-        if let Some(b) = a {
+        if let Some(b) = self.queue.access().pop() {
             self.wake_writer();
-            core::task::Poll::Ready(Some(b))
-        } else {
-            // A full waker queue means the readers of this stream have already left more pending
-            // wakeups than the queue holds. Any queued waker resumes a reader that comes back to
-            // poll this queue, so one is replaced rather than dropping the wakeup, which would
-            // strand the reader until the next element arrived. Panicking here is not an option
-            // either: this runs on the far side of an interrupt handler's wakeup.
-            if self.wakers.access().push(cx.waker().clone()).is_err() {
-                let _ = self.wakers.access().pop();
-                let _ = self.wakers.access().push(cx.waker().clone());
-            }
-            core::task::Poll::Pending
+            return core::task::Poll::Ready(Some(b));
         }
+        // Registering before the queue is looked at a second time closes the window in which a
+        // producer could fill the queue, find no waker here, and never announce the element again:
+        // the reader would be left asleep on a queue that is not empty. Registered first, one of the
+        // two orders always holds - either the producer sees this waker, or the second look below
+        // sees the element the producer left behind.
+        register_waker(&self.wakers.access(), cx.waker());
+        if let Some(b) = self.queue.access().pop() {
+            self.wake_writer();
+            return core::task::Poll::Ready(Some(b));
+        }
+        core::task::Poll::Pending
     }
 }
 
@@ -1157,18 +1201,18 @@ impl<T> futures::Stream for IrqStreamReader<T> {
         self: core::pin::Pin<&mut Self>,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Option<Self::Item>> {
-        let a = self.queue.access().pop();
-        if let Some(b) = a {
+        if let Some(b) = self.queue.access().pop() {
             self.wake_writer();
-            core::task::Poll::Ready(Some(b))
-        } else {
-            // See the note in the `&IrqStreamReader` implementation of this method.
-            if self.wakers.access().push(cx.waker().clone()).is_err() {
-                let _ = self.wakers.access().pop();
-                let _ = self.wakers.access().push(cx.waker().clone());
-            }
-            core::task::Poll::Pending
+            return core::task::Poll::Ready(Some(b));
         }
+        // See the note in the `&IrqStreamReader` implementation of this method: register, then
+        // look again, so that a producer cannot slip an element in between the two.
+        register_waker(&self.wakers.access(), cx.waker());
+        if let Some(b) = self.queue.access().pop() {
+            self.wake_writer();
+            return core::task::Poll::Ready(Some(b));
+        }
+        core::task::Poll::Pending
     }
 }
 
@@ -1201,7 +1245,28 @@ impl<T: Unpin> core::future::Future for IrqWriteElement<T> {
         // with the statement: guarding another structure inside the arms would nest the two, and
         // the inner one would unmask the interrupt while the outer section still expects it off.
         let result = self.queue.access().push(t);
-        match result {
+        let t = match result {
+            Ok(()) => {
+                while let Some(w) = self.wakers.interrupt_access().pop() {
+                    w.wake();
+                }
+                return core::task::Poll::Ready(());
+            }
+            Err(t) => t,
+        };
+        self.stuff = Some(t);
+        register_waker(&self.write_wakers.access(), cx.waker());
+        // Registering before the second attempt is what makes this correct rather than merely
+        // optimistic: the reader makes room and then empties the write-waker queue, so a writer
+        // that parked after that emptying would sleep on a queue that has room, and nothing else
+        // is obliged to wake it. Either the reader sees the waker registered above, or this second
+        // push takes the room the reader just freed. The guards are bound and dropped statement by
+        // statement, as above, so no two of them are ever held at once.
+        let Some(t) = self.stuff.take() else {
+            return core::task::Poll::Pending;
+        };
+        let retry = self.queue.access().push(t);
+        match retry {
             Ok(()) => {
                 while let Some(w) = self.wakers.interrupt_access().pop() {
                     w.wake();
@@ -1210,10 +1275,6 @@ impl<T: Unpin> core::future::Future for IrqWriteElement<T> {
             }
             Err(t) => {
                 self.stuff = Some(t);
-                if self.write_wakers.access().push(cx.waker().clone()).is_err() {
-                    let _ = self.write_wakers.access().pop();
-                    let _ = self.write_wakers.access().push(cx.waker().clone());
-                }
                 core::task::Poll::Pending
             }
         }
@@ -1344,7 +1405,8 @@ impl<T: Unpin> core::future::Future for StreamWriteElement<T> {
             return core::task::Poll::Pending;
         };
         // See the note in [IrqWriteElement] for why the element is taken out before the push.
-        match self.queue.push(t) {
+        let result = self.queue.push(t);
+        match result {
             Ok(()) => {
                 // A reader sleeping on an empty queue is only told about the element by this
                 // wakeup. Without it a datagram sits in the queue until something else writes,
@@ -1356,11 +1418,27 @@ impl<T: Unpin> core::future::Future for StreamWriteElement<T> {
             }
             Err(t) => {
                 self.stuff = Some(t);
-                if self.write_wakers.push(cx.waker().clone()).is_err() {
-                    let _ = self.write_wakers.pop();
-                    let _ = self.write_wakers.push(cx.waker().clone());
+                register_waker(&self.write_wakers, cx.waker());
+                // The writer takes an element and then empties the write-waker queue, so a writer
+                // that found no room and registered afterwards could be left asleep with room in
+                // the queue and no one obliged to look again. Registered first, either the reader
+                // wakes this writer or the retry below takes the room the reader just made. A
+                // stalled writer is a stalled transmission, which is how a connection hangs.
+                let Some(t) = self.stuff.take() else {
+                    return core::task::Poll::Pending;
+                };
+                match self.queue.push(t) {
+                    Ok(()) => {
+                        while let Some(w) = self.wakers.pop() {
+                            w.wake();
+                        }
+                        core::task::Poll::Ready(())
+                    }
+                    Err(t) => {
+                        self.stuff = Some(t);
+                        core::task::Poll::Pending
+                    }
                 }
-                core::task::Poll::Pending
             }
         }
     }
@@ -1478,20 +1556,21 @@ impl<T> futures::Stream for &StreamReader<T> {
         self: core::pin::Pin<&mut Self>,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Option<Self::Item>> {
-        let a = self.queue.pop();
-        if let Some(b) = a {
+        if let Some(b) = self.queue.pop() {
             self.wake_writer();
-            core::task::Poll::Ready(Some(b))
-        } else {
-            // A full waker queue only means that more pending wakeups are queued than the queue
-            // holds. Any one of them resumes a reader that comes back to poll this queue, so one is
-            // replaced rather than panicking or dropping the wakeup.
-            if self.wakers.push(cx.waker().clone()).is_err() {
-                let _ = self.wakers.pop();
-                let _ = self.wakers.push(cx.waker().clone());
-            }
-            core::task::Poll::Pending
+            return core::task::Poll::Ready(Some(b));
         }
+        // Registered before the queue is looked at a second time, because a producer empties the
+        // waker queue after it fills the item queue. Finding the queue empty and then registering
+        // would let an element pushed in between be queued without announcing itself, and the
+        // reader would sleep on a queue that is no longer empty. The connections of the tcp layer
+        // park here, so a reader left asleep this way stalls a connection for good.
+        register_waker(&self.wakers, cx.waker());
+        if let Some(b) = self.queue.pop() {
+            self.wake_writer();
+            return core::task::Poll::Ready(Some(b));
+        }
+        core::task::Poll::Pending
     }
 }
 
@@ -1501,18 +1580,18 @@ impl<T> futures::Stream for StreamReader<T> {
         self: core::pin::Pin<&mut Self>,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Option<Self::Item>> {
-        let a = self.queue.pop();
-        if let Some(b) = a {
+        if let Some(b) = self.queue.pop() {
             self.wake_writer();
-            core::task::Poll::Ready(Some(b))
-        } else {
-            // See the note in the `&StreamReader` implementation of this method.
-            if self.wakers.push(cx.waker().clone()).is_err() {
-                let _ = self.wakers.pop();
-                let _ = self.wakers.push(cx.waker().clone());
-            }
-            core::task::Poll::Pending
+            return core::task::Poll::Ready(Some(b));
         }
+        // See the note in the `&StreamReader` implementation of this method: register, then look
+        // again, so that a producer cannot slip an element in between the two.
+        register_waker(&self.wakers, cx.waker());
+        if let Some(b) = self.queue.pop() {
+            self.wake_writer();
+            return core::task::Poll::Ready(Some(b));
+        }
+        core::task::Poll::Pending
     }
 }
 

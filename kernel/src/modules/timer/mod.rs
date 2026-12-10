@@ -15,6 +15,49 @@ pub mod hpet;
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 pub mod x86;
 
+/// The address of a free running counter, registered by a timer hardware that has one.
+///
+/// Zero means no counter has been registered.
+static COUNTER_ADDRESS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// The period of that counter in femtoseconds, or zero when there is no counter.
+static COUNTER_PERIOD_FS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Offer a free running counter as the machine's monotonic clock.
+///
+/// This exists because a count of scheduler yields is not a measurement of time. A pass over a
+/// run queue whose tasks are all parked takes nanoseconds, so anything calibrated in yields is a
+/// fraction of its nominal length whenever the machine happens to be quiet - which is precisely
+/// when a driver waiting for a peer most needs the wait to be real.
+///
+/// The counter is read directly rather than through the owning device's guards: it is read only,
+/// and a driver taking a device guard just to ask what time it is would mask that device's
+/// interrupt line to do it.
+pub fn set_counter(address: usize, period_fs: u32) {
+    if address != 0 && period_fs != 0 {
+        COUNTER_PERIOD_FS.store(period_fs as u64, core::sync::atomic::Ordering::Relaxed);
+        COUNTER_ADDRESS.store(address, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Microseconds since the counter began, or [None] when the machine offers no counter.
+///
+/// The value is only meaningful against other values read from the same counter, so every caller
+/// takes the difference; it is also what an hpet reports, which starts at zero when the chip is
+/// reset and is not reset by this kernel.
+pub fn micros() -> Option<u64> {
+    let address = COUNTER_ADDRESS.load(core::sync::atomic::Ordering::Acquire);
+    let period = COUNTER_PERIOD_FS.load(core::sync::atomic::Ordering::Relaxed);
+    if address == 0 || period == 0 {
+        return None;
+    }
+    // SAFETY: the address is that of a memory mapped counter, registered by the device that maps
+    // it, and the read is 8 bytes wide, which is the width of every hpet main counter.
+    let ticks = unsafe { core::ptr::read_volatile(address as *const u64) };
+    // Multiplied in the wider type so that the product cannot overflow before the division,
+    // which on a 100 MHz counter would happen a little over five hours after boot.
+    Some(((ticks as u128 * period as u128) / 1_000_000_000) as u64)
+}
+
 /// The errors that can occur obtaining a timer
 #[derive(Debug)]
 pub enum TimerError {

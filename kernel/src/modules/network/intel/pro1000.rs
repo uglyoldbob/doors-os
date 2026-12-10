@@ -711,6 +711,16 @@ impl TxBuffers {
     }
 }
 
+/// Packets the driver buffers for the network stack before it starts dropping them.
+///
+/// The stack prints every frame it takes when extra kernel logging is on, which costs tens of
+/// milliseconds per frame on an emulated serial port, so this is what stands between a burst on
+/// the wire and dropped traffic. It is bounded because the receive loop must never stop for one
+/// slow consumer.
+const RX_STREAM_SIZE: usize = 64;
+/// The number of wakers held for each of the driver's packet streams.
+const STREAM_WAKERS: usize = 16;
+
 /// The internal data for the network card, used in interrupt and non-interrupt contexts
 struct IntelPro1000DeviceInternal {
     /// The main way to access the device
@@ -763,7 +773,7 @@ impl Arc<IntelPro1000DeviceInternal> {
 impl IntelPro1000DeviceInternal {
     /// Create a new Self
     fn new(bar0: crate::IrqGuarded<MemoryOrIo>, up: AtomicBool, common: &IrqGuardedInner) -> Self {
-        let p = new_irq_stream(common, 10, 5);
+        let p = new_irq_stream(common, RX_STREAM_SIZE, STREAM_WAKERS);
         Self {
             bar0,
             up,
@@ -949,7 +959,13 @@ bitflags::bitflags! {
         const RXDMT = 1<<4;
         /// Receiver overrun
         const RXO = 1<<6;
-        /// Receiver timer interrupt
+        /// Receive timer: the receive delay timer expired with descriptors written back that
+        /// nothing has taken yet.
+        ///
+        /// This is the cause raised for an ordinary arriving frame. The descriptor minimum
+        /// threshold below only fires once the ring has filled to it, so without this one a small
+        /// burst - an arp reply, for instance - sits in the ring with nothing left to announce it,
+        /// which is indistinguishable from a peer that never answered.
         const RXT = 1<<7;
         /// MDIO access complete
         const MDAC = 1<<9;
@@ -1049,7 +1065,7 @@ bitfield::bitfield! {
     rxdmt, _: 4;
     /// receiver overrun
     rxo, _: 6;
-    /// receiver timer interrupt
+    /// receive timer, the cause raised for arriving frames. See [InterruptMask::RXT].
     rxt, _: 7;
     /// mdio access complete
     mdac, _: 9;
@@ -1671,70 +1687,104 @@ impl IntelPro1000Device {
             if reason.rxo() {
                 this.rx_overruns.fetch_add(1, Ordering::Relaxed);
             }
-            if !(reason.rxdmt() || reason.rxt() || reason.rxseq() || reason.rxo()) {
-                continue;
-            }
-            let Some((ring, index)) = rxbufs.as_mut() else {
-                // The receiver has not been set up yet.
+            // The ring is drained whatever the cause turned out to be, and the result of the drain
+            // is what decides whether to keep going.
+            //
+            // Testing the cause first and only then reading the ring was the bug: which causes a
+            // part raises, and when, is a property of the chip and of how the thresholds are set,
+            // and any receive cause outside the handful the handler named was acknowledged here and
+            // then ignored. The frames stayed in the ring with their cause cleared and the
+            // controller's interrupt pin dropped, so nothing arrived until a later frame happened to
+            // raise a cause this code did recognise. Reception therefore worked in bursts and looked
+            // exactly like a peer that had stopped answering. Draining unconditionally costs one
+            // compare against the head pointer when there is nothing to do, and cannot lose the
+            // frames that a later interrupt would have reported.
+            let drained = Self::drain_receive(&mut bar0, &mut rxbufs, this, packet);
+            if drained == 0 {
                 break;
-            };
-            // Bound the work by the size of the ring.
-            for _ in 0..ring.count() {
-                // The head pointer is the descriptor the device will write next, so every
-                // descriptor between the consumer index and the head has been fetched.
-                let head = bar0.read(IntelPro1000Registers::RxDescHead as u16) as usize;
-                if *index as usize == head {
-                    break;
-                }
-                let desc = ring.desc(*index as usize);
-                let status = unsafe { core::ptr::read_volatile(&(*desc).status) };
-                if !status.dd() {
-                    // Fetched but not written back yet. The next interrupt picks this up.
-                    break;
-                }
-                let length = unsafe { core::ptr::read_volatile(&(*desc).length) } as usize;
-                let errors = unsafe { core::ptr::read_volatile(&(*desc).errors) };
-                // Make sure the buffer read below cannot be moved above the status check.
-                core::sync::atomic::compiler_fence(Ordering::Acquire);
-
-                if !status.eop() {
-                    // The packet spans more than one descriptor. Not supported yet; drop the
-                    // descriptor and move on rather than panicking in interrupt context.
-                    doors_macros::todo_item!("Process a packet covering more than one descriptor");
-                    this.rx_dropped.fetch_add(1, Ordering::Relaxed);
-                } else if errors.0 != 0 {
-                    this.rx_errors.fetch_add(1, Ordering::Relaxed);
-                } else if length == 0 || length > PACKET_BUFFER_SIZE {
-                    // The length comes from the device, so it is checked against the size of the
-                    // buffer it indexes into rather than against the size of the packet struct.
-                    this.rx_dropped.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    // The device wrote the payload before it wrote back the descriptor, so the
-                    // buffer can be read normally now.
-                    let payload = &ring.data[*index as usize].bytes()[..length];
-                    packet.copy(payload);
-                    if this.packet_stream_tx.push_interrupt(**packet).is_err() {
-                        this.rx_dropped.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-
-                // Hand the descriptor back to the device. Clearing the status byte is what marks
-                // the buffer as free again; leaving it set makes the device treat the descriptor
-                // as still owned by the driver, and the driver would re-deliver the stale packet.
-                unsafe {
-                    core::ptr::write_volatile(&mut (*desc).status, RxBufferStatus(0));
-                    core::ptr::write_volatile(&mut (*desc).length, 0);
-                }
-                core::sync::atomic::compiler_fence(Ordering::Release);
-                // The tail names the first descriptor the device may not write, so it must stay
-                // strictly ahead of the head: writing the consumer index itself would mean "no
-                // buffers" as soon as the handler drained the frames that caused this interrupt.
-                // The descriptor freed a moment ago is the one held back as the spare, and it is
-                // handed over by the next consumption.
-                bar0.write(IntelPro1000Registers::RxDescTail as u16, *index as u32);
-                *index = ((*index as usize + 1) % ring.count()) as u8;
             }
         }
+    }
+
+    /// Move every frame the controller has written back out of the receive ring and into the
+    /// packet stream, and return how many descriptors were consumed.
+    ///
+    /// The guards are passed in rather than taken here: they are not reentrant, and the interrupt
+    /// handler and any non-interrupt drain reach this point holding them in different ways. The
+    /// descriptor bookkeeping is the subtle part of the driver, so it exists once.
+    fn drain_receive(
+        bar0: &mut MemoryOrIo,
+        rxbufs: &mut Option<(RxBuffers, u8)>,
+        this: &Arc<IntelPro1000DeviceInternal>,
+        packet: &mut Box<super::super::RawEthernetPacket>,
+    ) -> usize {
+        let Some((ring, index)) = rxbufs.as_mut() else {
+            // The receiver has not been set up yet.
+            return 0;
+        };
+        let mut consumed = 0;
+        // Bound the work by the size of the ring.
+        for _ in 0..ring.count() {
+            let desc = ring.desc(*index as usize);
+            let status = unsafe { core::ptr::read_volatile(&(*desc).status) };
+            // The descriptor done bit is what says a frame is here.
+            //
+            // This used to ask the device for its head pointer and stop when the consumer index
+            // reached it, treating the descriptor done bit as a secondary check. That inverts the
+            // authority: the head pointer is the index the controller will fetch next, which tells
+            // the driver nothing about the descriptors it has already written back, and the two
+            // could disagree while frames sat in the ring with their done bit set. The handler then
+            // reported an empty ring on a ring that was not empty, and because the cause had just
+            // been acknowledged nothing came to look again. Walking on the done bit is both the
+            // documented test and self-consistent: the descriptors are consumed in the order the
+            // controller was given them, so the first one without a frame ends the walk.
+            if !status.dd() {
+                break;
+            }
+            let length = unsafe { core::ptr::read_volatile(&(*desc).length) } as usize;
+            let errors = unsafe { core::ptr::read_volatile(&(*desc).errors) };
+            // Make sure the buffer read below cannot be moved above the status check.
+            core::sync::atomic::compiler_fence(Ordering::Acquire);
+
+            if !status.eop() {
+                // The packet spans more than one descriptor. Not supported yet; drop the
+                // descriptor and move on rather than panicking in interrupt context.
+                doors_macros::todo_item!("Process a packet covering more than one descriptor");
+                this.rx_dropped.fetch_add(1, Ordering::Relaxed);
+            } else if errors.0 != 0 {
+                this.rx_errors.fetch_add(1, Ordering::Relaxed);
+            } else if length == 0 || length > PACKET_BUFFER_SIZE {
+                // The length comes from the device, so it is checked against the size of the
+                // buffer it indexes into rather than against the size of the packet struct.
+                this.rx_dropped.fetch_add(1, Ordering::Relaxed);
+            } else {
+                // The device wrote the payload before it wrote back the descriptor, so the
+                // buffer can be read normally now.
+                let payload = &ring.data[*index as usize].bytes()[..length];
+                packet.copy(payload);
+                if this.packet_stream_tx.push_interrupt(**packet).is_err() {
+                    this.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            // Hand the descriptor back to the device. Clearing the status byte is what marks
+            // the buffer as free again; leaving it set makes the device treat the descriptor
+            // as still owned by the driver, and the driver would re-deliver the stale packet.
+            unsafe {
+                core::ptr::write_volatile(&mut (*desc).status, RxBufferStatus(0));
+                core::ptr::write_volatile(&mut (*desc).length, 0);
+            }
+            core::sync::atomic::compiler_fence(Ordering::Release);
+            // The tail names the first descriptor the device may not write, so it must stay
+            // strictly ahead of the head: writing the consumer index itself would mean "no
+            // buffers" as soon as the handler drained the frames that caused this interrupt.
+            // The descriptor freed a moment ago is the one held back as the spare, and it is
+            // handed over by the next consumption.
+            bar0.write(IntelPro1000Registers::RxDescTail as u16, *index as u32);
+            *index = ((*index as usize + 1) % ring.count()) as u8;
+            consumed += 1;
+        }
+        consumed
     }
 
     /// Record that an interrupt arrived while an asynchronous user held the device, and hold the
@@ -1770,6 +1820,10 @@ impl IntelPro1000Device {
         crate::VGA
             .print_str_async(&format!("Enabling interrupts on IRQ {}\r\n", irqnum))
             .await;
+        // The causes serviced by [Self::handle_interrupt], and nothing else: transmit completion is
+        // polled, so the transmit causes would only add interrupts. `RXT` is the one that matters -
+        // see the note on it - and `RXDMT` covers a burst that fills the ring to the threshold
+        // before the timer expires.
         let enable = InterruptMask::LSC
             | InterruptMask::RXSEQ
             | InterruptMask::RXDMT
@@ -1980,7 +2034,7 @@ impl PciFunctionDriverTrait for IntelPro1000 {
         let com = IrqGuardedInner::new(IrqNumbers::Only1(irqnum), false, true, |_| {}, |_| {});
         let m = IrqGuarded::new(bar0, &com);
         let up = AtomicBool::new(false);
-        let ps = crate::common::new_irq_stream(&com, 10, 10);
+        let ps = crate::common::new_irq_stream(&com, RX_STREAM_SIZE, STREAM_WAKERS);
         let mut d = IntelPro1000Device {
             internal: Arc::new(IntelPro1000DeviceInternal::new(m, up, &com)),
             _bars: bars,

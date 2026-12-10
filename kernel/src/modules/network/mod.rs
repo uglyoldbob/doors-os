@@ -100,14 +100,102 @@ const LAST_SOURCE_PORT: u16 = 65535;
 /// burst and the buffer memory every bound port holds.
 const UDP_QUEUE_SIZE: usize = 32;
 
-/// The number of arp requests sent for one destination before a packet is dropped.
-const ARP_REQUEST_TRIES: u32 = 3;
-/// How many scheduler yields to wait for an arp reply after each request.
+/// Milliseconds between arp requests sent for one destination.
+const ARP_REQUEST_RETRY_MS: u64 = 500;
+/// Milliseconds a destination is given to answer before the packet that asked is dropped.
 ///
-/// The delay helpers in [crate::modules::timer] panic when no timer supports arbitrary timing,
-/// which is the same reason the device drivers count yields instead. Measured on qemu this is a
-/// little over fifty milliseconds per attempt.
-const ARP_RETRY_YIELDS: u32 = 50_000;
+/// This has to be longer than the interval between switching a receiver on and it actually
+/// accepting frames, which is neither obvious nor short. The e1000 model this kernel is tested
+/// against refuses all ingress for a second after every write to RCTL: `set_rx_control` arms
+/// `flush_queue_timer` at +1000 ms (hw/net/e1000.c), and while that timer is pending
+/// `e1000_can_receive` reports false and `e1000_receive_iov` takes nothing. Real hardware is not
+/// much kinder, because a link that has to negotiate does not receive until it has finished. A
+/// reply to the first request of a boot therefore cannot reach a resolution that gave up in a
+/// hundred milliseconds, so the first datagram of every boot was dropped on a network that was
+/// answering perfectly well.
+const ARP_RESOLVE_TIMEOUT_MS: u64 = 3000;
+/// The number of arp requests sent for one destination before a packet is dropped.
+///
+/// The total budget divided into the interval between requests.
+const ARP_REQUEST_TRIES: u32 = (ARP_RESOLVE_TIMEOUT_MS / ARP_REQUEST_RETRY_MS) as u32;
+/// Yields waited per millisecond on a machine that offers no counter.
+///
+/// A stand-in, not a calibration: it keeps the fallback short rather than pretending to measure
+/// anything. See [wait_for_ms].
+const FALLBACK_YIELDS_PER_MS: u32 = 50;
+
+/// Wait for `done` to become true, or for `ms` milliseconds to pass, whichever comes first.
+///
+/// Returns whether `done` was ever seen to be true.
+///
+/// The wait is measured against the free running counter rather than counted in yields: a pass
+/// over a run queue whose tasks are all parked takes nanoseconds, so a yield budget is a fraction
+/// of its nominal length on a quiet machine, which is precisely when a driver waiting for a peer
+/// most needs the wait to be real. [crate::modules::timer::delay_ms_async] is not used either: it
+/// reserves a hardware timer channel on every call, and a machine has only a handful.
+///
+/// Every poll in between is a yield, which is what lets the event waited for be delivered by some
+/// other task.
+pub(crate) async fn wait_for_ms<F: FnMut() -> bool>(ms: u64, mut done: F) -> bool {
+    if ms == 0 {
+        return done();
+    }
+    match crate::modules::timer::micros() {
+        Some(start) => {
+            let deadline = start + ms * 1000;
+            loop {
+                if done() {
+                    return true;
+                }
+                crate::executor::AsyncTask::yield_now().await;
+                // The condition is tested once more after the deadline as well, because the event
+                // may have arrived during the yield that ended the wait and an answer that arrived
+                // is never thrown away.
+                if crate::modules::timer::micros().map_or(true, |now| now >= deadline) {
+                    return done();
+                }
+            }
+        }
+        None => {
+            for _ in 0..ms as u32 * FALLBACK_YIELDS_PER_MS {
+                if done() {
+                    return true;
+                }
+                crate::executor::AsyncTask::yield_now().await;
+            }
+            done()
+        }
+    }
+}
+
+/// Wait roughly `ms` milliseconds, letting every other task run in the meantime.
+///
+/// See [wait_for_ms], of which this is the version that waits for nothing but time.
+pub(crate) async fn wait_ms(ms: u64) {
+    wait_for_ms(ms, || false).await;
+}
+
+/// A point `ms` milliseconds in the future, or [None] on a machine that cannot tell the time.
+///
+/// Paired with [reached], for the waits that must keep polling while they wait and so cannot use
+/// [wait_ms].
+pub(crate) fn deadline_after_ms(ms: u64) -> Option<u64> {
+    crate::modules::timer::micros().map(|now| now + ms * 1000)
+}
+
+/// Whether a wait started with [deadline_after_ms] is over.
+///
+/// The yield count is the fallback for a machine with no counter, where it is all that is left:
+/// a bound that is too short makes a driver retry sooner, which is the harmless direction.
+pub(crate) fn reached(deadline: Option<u64>, yields: u32) -> bool {
+    match deadline {
+        Some(limit) => crate::modules::timer::micros().map_or(true, |now| now >= limit),
+        None => yields >= FALLBACK_YIELDS_PER_TIMEOUT,
+    }
+}
+
+/// The fallback bound in yields for a wait that has no counter to run down.
+const FALLBACK_YIELDS_PER_TIMEOUT: u32 = 200_000;
 
 lazy_static::lazy_static! {
     /// Represents all network adapters for the kernel
@@ -141,6 +229,42 @@ struct RegisteredAdapter {
     sender: IrqStreamWriter<RawEthernetPacket>,
 }
 
+/// True once [receive_packets] has been polled and is therefore taking frames off its adapter.
+///
+/// See [wait_for_receiver] for why anybody would need to know.
+static RECEIVE_TASK_LIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Milliseconds [wait_for_receiver] is prepared to wait for the receive task to appear.
+///
+/// Generous, because the alternative to waiting is publishing an adapter that cannot receive, and
+/// because the only cost of the bound being long is a slower boot on a machine whose driver has
+/// already failed.
+const RECEIVE_STARTUP_WAIT_MS: u64 = 2000;
+
+/// Wait until the task that receives frames for this adapter has started running.
+///
+/// Publishing an adapter is what makes the whole stack usable: [get_network_adapter] hands out its
+/// transmit queue, and anything that sends first has to resolve a link address, which means sending
+/// an arp request and then waiting for [receive_packets] to record the answer. That task is spawned
+/// here rather than run, and it takes a few passes over the executor's queues before its first
+/// poll, so sending was possible well before receiving was. Every address resolved in that window
+/// failed: the reply arrived while nobody was reading, and was recorded too late for the request
+/// that had already given up its attempts. Waiting for the task to report in costs one pass on a
+/// working machine and turns that class of failure into nothing at all.
+///
+/// The bound exists so that a machine whose receive task never starts comes up with a network that
+/// does not work instead of a machine that does not boot.
+async fn wait_for_receiver() {
+    for _ in 0..RECEIVE_STARTUP_WAIT_MS {
+        if RECEIVE_TASK_LIVE.load(core::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        wait_ms(1).await;
+    }
+    net_print_sync!("No receive task started for the network adapter, sending anyway\r\n");
+}
+
 /// Register a network adapter
 #[cfg_attr(feature = "backtrace", doors_macros::framed)]
 pub async fn register_network_adapter(mut na: NetworkAdapter) {
@@ -161,21 +285,21 @@ pub async fn register_network_adapter(mut na: NetworkAdapter) {
         .print_str_async("Spawning network code\r\n")
         .await;
     let nas = na.get_sender();
-    // The adapter is published before the tasks are spawned. A sender that is registered but not
-    // yet draining would let a transmit block forever in [EthernetLayer::send_raw_packet].
-    {
-        let mut nal = NETWORK_ADAPTERS.lock().await;
-        nal.insert(name.clone(), RegisteredAdapter { mac, sender: nas });
-    }
-    crate::print_locations().await;
     let r = crate::executor::spawn(async move {
         crate::VGA.print_str_async("Running network code\r\n").await;
         na.run(mac).await;
     });
-    crate::print_locations().await;
     crate::VGA
         .print_str_async(&alloc::format!("RESULT Spawning network code: {:?}\r\n", r))
         .await;
+    // The adapter is published only once frames can actually be taken off it, which cannot be
+    // before the task that takes them has been spawned and polled. Publishing earlier lets a caller
+    // send, and a reply to anything it sends would arrive for a loop that does not exist yet.
+    wait_for_receiver().await;
+    {
+        let mut nal = NETWORK_ADAPTERS.lock().await;
+        nal.insert(name.clone(), RegisteredAdapter { mac, sender: nas });
+    }
 }
 
 /// Grab a network adapter by name
@@ -636,6 +760,7 @@ pub async fn receive_packets(
     mut r: IrqStreamReader<RawEthernetPacket>,
     s: IrqStreamWriter<RawEthernetPacket>,
 ) {
+    RECEIVE_TASK_LIVE.store(true, core::sync::atomic::Ordering::Release);
     loop {
         while let Some(packet) = r.next().await {
             if let Ok(ep) = (&packet).try_into() {
@@ -2016,17 +2141,15 @@ async fn resolve_mac_address(ip: &Ip4Layer) -> Option<MacAddress> {
         net_print!("Requesting the link address of {}\r\n", ip.dest);
         let mut rp = RawEthernetPacket::new_box();
         request.send_raw_packet(&arp_layer, &mut rp).await;
-        for _ in 0..ARP_RETRY_YIELDS {
-            crate::executor::AsyncTask::yield_now().await;
-        }
-        // Looked for after waiting as well as before the next request. The reply is recorded by
-        // the receive task at an time of its own, so a reply that lands during the last wait of
-        // the last attempt still has to be seen rather than thrown away.
-        if let Some(mac) = lookup_mac(ip.dest) {
-            return Some(mac);
+        // The answer is watched for rather than slept through. The receive task records it whenever
+        // it reaches that frame, and a waiter that looks at each pass learns of it immediately
+        // instead of at the end of a delay picked for a differently loaded machine.
+        if wait_for_ms(ARP_REQUEST_RETRY_MS, || lookup_mac(ip.dest).is_some()).await {
+            return lookup_mac(ip.dest);
         }
     }
-    None
+    // One last look for a reply that arrived during the final wait of the final attempt.
+    lookup_mac(ip.dest)
 }
 
 /// Look up a recorded link address

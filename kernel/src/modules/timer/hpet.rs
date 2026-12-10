@@ -108,6 +108,10 @@ impl Hpet {
         let mut irq_values = [0; 32];
         let period = (r.general >> 32) as u32;
         crate::VGA.print_str(&alloc::format!("HPET PERIOD IS {}\r\n", period));
+        // The main counter is free running and needs no channel, so it is offered to anybody who
+        // needs to know how long something took. Drivers that wait for hardware used to count
+        // yields for that, which is not a measurement of time; see [super::set_counter].
+        super::set_counter(addr + core::mem::offset_of!(HpetRegisters, counter), period);
         for i in 0..num_channels {
             let creg = &mut r.channels[i as usize];
             let rcap = (creg.config >> 32) as u32;
@@ -252,20 +256,29 @@ impl core::future::Future for HpetChannelFuture {
         self: core::pin::Pin<&mut Self>,
         cx: &mut core::task::Context<'_>,
     ) -> core::task::Poll<Self::Output> {
-        let timer_done = {
-            let this = &mut self.internal.data.sync_access().registers;
-            let curval = unsafe { core::ptr::read_volatile(&this.counter) };
-            curval >= self.newval
-        };
-        if timer_done {
-            return core::task::Poll::Ready(());
-        } else {
-            let mut this = self.internal.data.sync_access();
-            if this.wakers[self.index as usize].is_none() {
-                this.wakers[self.index as usize].replace(cx.waker().clone());
-            }
-            return core::task::Poll::Pending;
+        // The channel's guard is held across both the registration and the comparison, which is
+        // what makes the order below safe. Registering first means one of two things always holds:
+        // either the interrupt finds this waker and wakes it, or the counter has already passed the
+        // compare value and the wait is over. Testing the counter first - which is what this did -
+        // leaves a window in which the interrupt fires between the test and the registration: the
+        // handler finds no waker to take, the compare value never arrives twice, and the task
+        // sleeps on a channel that has already told us everything it was going to tell.
+        let mut this = self.internal.data.sync_access();
+        if let Some(old) = this.wakers[self.index as usize].replace(cx.waker().clone()) {
+            // The slot is owned by this channel alone, so a waker found here belongs either to an
+            // earlier poll of this same task, in which case this is a spurious wakeup that costs
+            // one extra poll, or to a wait that was abandoned. Waking it is the only option that
+            // cannot strand a task, and the interrupt handler wakes wakers under this same guard.
+            old.wake();
         }
+        let curval = unsafe { core::ptr::read_volatile(&this.registers.counter) };
+        if curval >= self.newval {
+            // Nothing will fire for this compare value again, so take back the waker left above
+            // rather than hand it to the next wait on the channel as a wakeup nobody asked for.
+            this.wakers[self.index as usize].take();
+            return core::task::Poll::Ready(());
+        }
+        core::task::Poll::Pending
     }
 }
 
