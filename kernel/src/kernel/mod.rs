@@ -336,8 +336,21 @@ pub trait SystemTrait {
         handler: F,
     ) -> bool;
     /// Unregister an irq handler
+    ///
+    /// # Safety
+    ///
+    /// Mask the line first with [`SystemTrait::disable_irq`]. A handler that is already running
+    /// keeps a reference to itself, so this cannot pull the closure out from under a call in
+    /// progress, but an event delivered afterwards has nothing to service it: a level sensitive
+    /// device holds its line asserted and is never acknowledged, so it re-asserts as fast as the
+    /// controller will deliver it.
     unsafe fn unregister_irq_handler(&self, irq: u8);
-    /// Unregister an irq handler
+    /// Unregister an exception handler
+    ///
+    /// # Safety
+    ///
+    /// Same reasoning as [`SystemTrait::unregister_irq_handler`]: a handler already running keeps
+    /// itself alive, but an exception raised afterwards has no handler.
     unsafe fn unregister_exception_handler(&self, exception: u8);
     /// Register an exception handler
     fn register_exception_handler<F: FnMut() + Send + Sync + crate::Interrupt + 'static>(

@@ -161,6 +161,16 @@ toolchains (`kernel/rust-toolchain.toml` → nightly, `user/rust-toolchain.toml`
 - **`builder` forces a clean rebuild.** It deletes `ready_kernel`/`ready_user`; those are
   custom-command outputs whose recipe runs `cargo clean` in `./kernel` and `./user`. So the
   first `make` after any `builder` run is a full rebuild, by design.
+- **After switching `--name` to another machine, clean *all* of `./kernel/target`.** Switching
+  rewrites `kernel/config.toml`, and `kernel/build.rs` feeds its `machine_name` to
+  `--cfg kernel_machine`, which is what gates the serial driver (`kernel/src/modules/serial/mod.rs`).
+  If a stale artifact survives, the next build boots into
+  `Panic at src/boot/x86/boot64/../../variable.rs:306 ... assertion failed: !self.head.is_none()`
+  just after "Adding ACPI tables to system", and because kernel panics reach the VGA but never the
+  serial port the run looks merely silent (`serial.log` is 0 bytes). `cargo clean -p kernel
+  --release --target <triple>` and `cargo clean --release --target <triple>` have both been seen to
+  leave this in place while a plain `cargo clean` fixes it — the same thing the `make` rules do, see
+  the note above, which is why the hand-rolled build loop needs it explicitly.
 - **`builder` with a VirtualBox target has side effects outside the repo.** Its
   `build_config` immediately shells out to `VBoxManage`: it `unregistervm doors-os-64
   --delete`s and recreates the `doors-os-64` VM and reconfigures uarts/NICs/storage on

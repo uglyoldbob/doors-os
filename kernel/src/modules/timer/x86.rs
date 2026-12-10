@@ -88,8 +88,16 @@ pub struct Pit {
 
 impl Pit {
     /// Disable the pit
+    ///
+    /// The line is masked before the handler is removed. This runs while the pit is still ticking,
+    /// because the hpet discovery in the acpi setup replaces the pit's slot, so unregistering first
+    /// would leave a window in which an interrupt is delivered on a line that names no handler, and
+    /// a tick that had already started would be acknowledged against a handler table that no longer
+    /// holds it. Masking is what stops the line; the [`Arc`] in the table is what makes a tick that
+    /// beat the mask safe.
     pub fn disable(&mut self) {
         crate::VGA.print_str("DISABLING PIT IRQ\r\n");
+        crate::SYSTEM.read().disable_irq(0);
         unsafe { crate::SYSTEM.read().unregister_irq_handler(0) };
     }
 

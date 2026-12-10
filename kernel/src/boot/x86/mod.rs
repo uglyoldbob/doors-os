@@ -12,6 +12,7 @@ use crate::Locked;
 pub mod boot64;
 use acpi::AcpiTables;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 #[cfg(target_arch = "x86_64")]
 pub use boot64 as boot;
 
@@ -28,8 +29,64 @@ pub use boot::mem2;
 /// A generic interrupt or exception handler
 type Handler = dyn FnMut() + Send + Sync;
 
+/// A handler stored in one of the tables below.
+///
+/// A handler is called with its slot unlocked (see [boot::generic_irq]), so the dispatcher cannot
+/// borrow it out of the table: the line could be unregistered, and the closure with it, while the
+/// handler is still on the stack. The dispatcher takes an `Arc` clone under the lock instead, which
+/// keeps the handler alive for the duration of the call no matter what happens to the slot. That is
+/// the whole reason for this indirection; a plain `Box` would otherwise do.
+///
+/// The cell is required because a `FnMut` needs `&mut self` and an `Arc` only hands out `&`. The
+/// [Self::in_use] flag is what makes the exclusive reference the cell produces exclusive. For a
+/// hardware line the controller already guarantees it, because a vector is not delivered again until
+/// it is acknowledged and the acknowledgement is the last thing the dispatcher does; a handler that
+/// switches out part way through keeps its vector in service, so nothing can enter on top of it. A
+/// software interrupt is raised by an `int` instruction, which the controller never sees and so does
+/// not track, and a handler that switches out mid-call resumes with the interrupt flag of whatever
+/// yielded to it, so a second raise of the same vector really can arrive while the first is parked.
+/// The flag turns that case into a dropped event instead of two live calls of one closure.
+pub struct SharedHandler {
+    /// Set while a dispatcher is inside the closure.
+    in_use: core::sync::atomic::AtomicBool,
+    /// The closure, behind a cell so it can be called through the shared reference of an `Arc`.
+    /// The box is only there to give every closure the same size behind the pointer, and it costs
+    /// the single allocation made when a handler is registered.
+    handler: core::cell::UnsafeCell<Box<Handler>>,
+}
+
+// SAFETY: the closure is `Send + Sync`, and [SharedHandler::call] admits one caller at a time, so
+// sharing a reference between contexts cannot produce two callers of the same `FnMut`.
+unsafe impl Sync for SharedHandler {}
+
+impl SharedHandler {
+    /// Store a closure so that it can be registered as a handler.
+    pub fn new<F: FnMut() + Send + Sync + 'static>(f: F) -> Self {
+        Self {
+            in_use: core::sync::atomic::AtomicBool::new(false),
+            handler: core::cell::UnsafeCell::new(Box::new(f)),
+        }
+    }
+
+    /// Call the handler, or return without calling it if it is already running.
+    pub fn call(&self) {
+        if self
+            .in_use
+            .swap(true, core::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        // SAFETY: the flag above is held, so this is the only caller of this closure, which is what
+        // makes the exclusive reference to it unique. No second caller can arrive until it is given
+        // up again below, and a hardware vector could not arrive even then.
+        unsafe { (*self.handler.get())() };
+        self.in_use
+            .store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
 /// The irq handlers registered by the system
-static IRQ_HANDLERS: [Locked<Option<Box<Handler>>>; 256] = [const { Locked::new(None) }; 256];
+static IRQ_HANDLERS: [Locked<Option<Arc<SharedHandler>>>; 256] = [const { Locked::new(None) }; 256];
 
 /// The first idt vector handed out to a software interrupt.
 ///
@@ -47,11 +104,12 @@ pub const SOFT_IRQ_COUNT: usize = 16;
 ///
 /// These are deliberately not slots of [IRQ_HANDLERS]: a software interrupt does not belong to an
 /// irq line, and claiming one would keep a driver from ever registering that line.
-static SOFT_IRQ_HANDLERS: [Locked<Option<Box<Handler>>>; SOFT_IRQ_COUNT] =
+static SOFT_IRQ_HANDLERS: [Locked<Option<Arc<SharedHandler>>>; SOFT_IRQ_COUNT] =
     [const { Locked::new(None) }; SOFT_IRQ_COUNT];
 
 /// The exception handlers registered by the system
-static EXCEPTION_HANDLERS: [Locked<Option<Box<Handler>>>; 32] = [const { Locked::new(None) }; 32];
+static EXCEPTION_HANDLERS: [Locked<Option<Arc<SharedHandler>>>; 32] =
+    [const { Locked::new(None) }; 32];
 
 /// The entire list of io ports for an x86 machine
 pub static IOPORTS: Locked<IoPortManager> = Locked::new(IoPortManager::new());

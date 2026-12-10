@@ -5,8 +5,11 @@ use crate::modules::interrupt::InterruptControllerTrait;
 use crate::LockedArc;
 use alloc::alloc::Allocator;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::ptr::NonNull;
 use lazy_static::lazy_static;
+
+use super::SharedHandler;
 
 mod gdt;
 use gdt::GlobalDescriptorTable;
@@ -195,12 +198,20 @@ pub fn finish_irq(irqnum: u8) {
 /// to use today: an interrupt delivered on a vector that has no handler faults instead of being
 /// serviced, which for a device such as the pro/1000 means the driver waits forever for an interrupt
 /// that the cpu refused to take.
+///
+/// The lock is taken to reach the handler and then given up before the handler is called, exactly as
+/// in the 64-bit case, for the same reason: dropping the guard clears the preempt count, and the
+/// scheduling tick is serviced on this path, so holding it across the call would make every handler
+/// unpreemptable and stop the machine multitasking. The table holds an [`Arc`] and the clone is taken
+/// while the lock is held, so an unregister that lands part way through a handler cannot free the
+/// closure out from under the call.
 pub extern "x86-interrupt" fn generic_irq<const T: u8>(_: u32) {
-    let handle = super::IRQ_HANDLERS[T as usize].sync_lock();
-    let h3 = unsafe { handle.unsafe_destroy() };
-    let h3 = unsafe { h3.as_mut().unwrap() };
-    if let Some(h2) = h3 {
-        h2();
+    let handler = {
+        let slot = super::IRQ_HANDLERS[T as usize].sync_lock();
+        slot.as_ref().map(Arc::clone)
+    };
+    if let Some(handler) = handler {
+        handler.call();
     }
     // The end of interrupt goes last. A level sensitive line is still asserted until the device
     // acknowledges its own cause register, so acknowledging at the controller first makes the
@@ -214,11 +225,12 @@ pub extern "x86-interrupt" fn generic_irq<const T: u8>(_: u32) {
 /// controller, so there is nothing to acknowledge, and writing one anyway would retire whichever
 /// hardware interrupt really is in service at the time.
 pub extern "x86-interrupt" fn generic_soft_irq<const T: u8>(_: u32) {
-    let handle = super::SOFT_IRQ_HANDLERS[T as usize].sync_lock();
-    let h3 = unsafe { handle.unsafe_destroy() };
-    let h3 = unsafe { h3.as_mut().unwrap() };
-    if let Some(h2) = h3 {
-        h2();
+    let handler = {
+        let slot = super::SOFT_IRQ_HANDLERS[T as usize].sync_lock();
+        slot.as_ref().map(Arc::clone)
+    };
+    if let Some(handler) = handler {
+        handler.call();
     }
 }
 
@@ -412,7 +424,7 @@ impl crate::kernel::SystemTrait for LockedArc<X86System<'_>> {
         exception: u8,
         handler: F,
     ) -> bool {
-        let a = Box::new(handler);
+        let a = Arc::new(SharedHandler::new(handler));
         let mut irqs = super::EXCEPTION_HANDLERS[exception as usize].sync_lock();
         if irqs.is_none() {
             irqs.replace(a);
@@ -434,7 +446,7 @@ impl crate::kernel::SystemTrait for LockedArc<X86System<'_>> {
         for i in (0..super::SOFT_IRQ_COUNT).rev() {
             let mut handle = super::SOFT_IRQ_HANDLERS[i].sync_lock();
             if handle.is_none() {
-                let h = Box::new(h);
+                let h = Arc::new(SharedHandler::new(h));
                 *handle = Some(h);
                 // The idt dispatches on the vector, so the handle carries the vector rather than
                 // the index of its slot in the table.
@@ -472,7 +484,7 @@ impl crate::kernel::SystemTrait for LockedArc<X86System<'_>> {
         irq: u8,
         handler: F,
     ) -> bool {
-        let a = Box::new(handler);
+        let a = Arc::new(SharedHandler::new(handler));
         let mut irqs = super::IRQ_HANDLERS[irq as usize].sync_lock();
         if irqs.is_none() {
             irqs.replace(a);
