@@ -147,11 +147,45 @@ pub extern "x86-interrupt" fn page_fault_exception(_: u32, _code: u32) {
 }
 
 /// The ending portion of an irq handler
+///
+/// The acknowledgement runs with maskable interrupts switched off, restoring whatever the interrupt
+/// flag was beforehand. Everything it takes is a spin lock - the controller behind a reader/writer
+/// lock, and the interrupt controller's own registers behind a guard - and none of them is
+/// reentrant, so an interrupt that arrives between taking one and releasing it spins forever on a
+/// holder that cannot run until the new handler returns.
+///
+/// And this function really can be entered with interrupts on. A context switch saves nothing but
+/// the stack pointer, so a task that a tick switched out in the middle of this handler - the tick's
+/// acknowledgement is deferred until it is resumed, because the switch leaves the interrupt through
+/// another context rather than through a return - carries on from where it stopped with the
+/// interrupt flag of whatever yielded to it, and yielding happens in ordinary task context, where
+/// interrupts are enabled. Without the mask a second interrupt that lands inside the resumed
+/// acknowledgement wedges the machine for good: the cpu sits in the end of interrupt spin loop,
+/// waiting on a lock held by the code it just interrupted, which nothing is ever coming to
+/// release.
+///
+/// The flags are saved and restored as raw bits rather than through the `x86` crate's flag accessors
+/// because those model the register as a set of known bits, and writing the truncated value back
+/// would drop the ones it does not name.
 pub fn finish_irq(irqnum: u8) {
-    let p = crate::kernel::INTERRUPT_CONTROLLER.read();
-    if let Some(p) = p.as_ref() {
-        p.end_of_interrupt(irqnum)
+    // SAFETY: pushfd/popfd only move the flags register through a general purpose register, this
+    // sequence always restores the value it saved, and no memory outside the stack is touched.
+    let flags: u32 = unsafe {
+        let f: u32;
+        core::arch::asm!("pushfd", "pop {f}", f = out(reg) f);
+        f
+    };
+    // SAFETY: cli only clears the interrupt flag, which the restore below puts back.
+    unsafe { x86::irq::disable() };
+    {
+        let p = crate::kernel::INTERRUPT_CONTROLLER.read();
+        if let Some(p) = p.as_ref() {
+            p.end_of_interrupt(irqnum)
+        }
     }
+    // SAFETY: this restores exactly the value saved above, so it cannot enable interrupts on a
+    // machine that had them masked on entry.
+    unsafe { core::arch::asm!("push {f}", "popfd", f = in(reg) flags) };
 }
 
 /// The irq handler for every legacy interrupt line.

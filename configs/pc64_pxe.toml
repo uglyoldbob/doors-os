@@ -10,6 +10,7 @@ gdbstub = true
 mm_debug = false
 test = false
 network = false
+net_frame_prints = false
 modules = ["hpet", "pci", "intelpro1000"]
 
 [disk.unique.Network]

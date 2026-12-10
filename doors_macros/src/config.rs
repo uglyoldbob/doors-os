@@ -16,6 +16,16 @@ pub struct KernelConfig {
     pub test: bool,
     /// Should network functionality be included?
     pub network: bool,
+    /// Should the network stack print every frame it sends and receives?
+    ///
+    /// These dumps are the noisiest thing the kernel produces on a busy segment, and they are not
+    /// free: the receive loop formats and writes a frame while every other task waits for it to
+    /// come back, so a machine that is being watched can receive far less than one that is not.
+    /// The rest of the network logging is left to `DEBUG_PRINT`, which the console turns on and
+    /// off at run time; this is a per-machine choice, because the dumps are worth their cost only
+    /// while someone is reading them.
+    #[serde(default)]
+    pub net_frame_prints: bool,
     /// What modules should be compiled into the kernel
     pub modules: HashSet<String>,
 }

@@ -74,6 +74,21 @@ macro_rules! net_print {
     };
 }
 
+/// Report one frame handed to the transmitter, when the machine was built to dump frames.
+///
+/// The same reasoning as the macro of that name in [crate::modules::network], which this cannot
+/// reuse: a `macro_rules!` is only in scope in the text that follows it, and the driver's module
+/// is declared before that one exists, which is why the driver declares its own logging macros.
+macro_rules! frame_print {
+    ($($arg:tt)*) => {
+        if doors_macros::config_check_equals!(net_frame_prints, "true")
+            && crate::DEBUG_PRINT.load(core::sync::atomic::Ordering::SeqCst)
+        {
+            crate::VGA.print_str_async(&format!($($arg)*)).await;
+        }
+    };
+}
+
 /// The number of receive descriptors. Each one gets its own packet buffer.
 const RX_DESC_COUNT: usize = 32;
 /// The number of transmit descriptors.
@@ -1111,7 +1126,7 @@ impl NetworkAdapterTrait for IntelPro1000Device {
     async fn send_pending_packets(mut self) {
         loop {
             if let Some(p) = self.recvr.next().await {
-                net_print!("Sending a packet of {} bytes\r\n", p.length);
+                frame_print!("Sending a packet of {} bytes\r\n", p.length);
                 if let Err(e) = self.send_packet(&p.data[0..p.length]).await {
                     crate::VGA
                         .print_str_async(&format!("Failed to send packet {:?}\r\n", e))

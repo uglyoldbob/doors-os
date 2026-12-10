@@ -10,6 +10,7 @@ gdbstub = false
 mm_debug = false
 test = false
 network = false
+net_frame_prints = false
 modules = []
 
 [disk.unique.Network]

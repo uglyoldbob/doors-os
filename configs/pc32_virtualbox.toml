@@ -10,6 +10,7 @@ gdbstub = true
 mm_debug = false
 test = false
 network = false
+net_frame_prints = false
 modules = ["hpet"]
 
 [disk.unique.Cd]

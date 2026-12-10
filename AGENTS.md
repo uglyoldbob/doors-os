@@ -66,6 +66,7 @@ gdbstub = false        # must be true for `make gdb` (kernel-side gdbstub)
 mm_debug = false
 test = false           # true => the self-test kernel variety
 network = true         # must be true whenever a network module is listed
+net_frame_prints = false # true => dump every sent/received frame; see the note below
 modules = ["hpet", "pci", "intelpro1000"]
 
 [disk.unique.Cd]                         # or [disk.unique.Network]
@@ -92,6 +93,17 @@ the same machine config works on different hosts. Emulator-specific structs
 `intelpro1000` is a PCI driver, so it needs `pci` (enforced by `module_requires!`, which emits a
 `compile_error!`), and it lives under `modules::network`, which is gated by the `network` config
 flag rather than by `modules`. So `intelpro1000` requires both `pci` and `network = true`.
+
+`net_frame_prints` is read at compile time (`config_check_equals!` expands to `true`/`false`), so
+flipping it takes a kernel rebuild rather than a run-time switch. It gates only the once-per-frame
+dumps — the hex dump of every received frame, and the `Ip4 header` / `QUEUED A PACKET TO SEND` /
+`Sending a packet of N bytes` lines on transmit — which cost in proportion to traffic because the
+receive loop is the code doing the writing. The rest of the network logging stays on the run-time
+`DEBUG_PRINT` flag, which `kernel/src/main.rs` turns on unconditionally.
+
+The schema lives in `doors_macros/src/config.rs` (`KernelConfig`), included by both the builder and
+`kernel/build.rs` through `doors_macros::define_config!()`, so a new key is a new field there. Give
+it `#[serde(default)]` if the `configs/*.toml` files should not all have to spell it out.
 
 ---
 

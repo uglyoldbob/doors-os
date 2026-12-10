@@ -20,7 +20,11 @@ pub mod x86;
 /// Zero means no counter has been registered.
 static COUNTER_ADDRESS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 /// The period of that counter in femtoseconds, or zero when there is no counter.
-static COUNTER_PERIOD_FS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+///
+/// Held at 32 bits because that is the width of the register it comes from, and because a machine
+/// narrower than a word cannot perform an 8 byte atomic at all: on i486, which has no `cmpxchg8b`,
+/// an `AtomicU64` turns into a call to `__atomic_load_8` that nothing in the kernel implements.
+static COUNTER_PERIOD_FS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Offer a free running counter as the machine's monotonic clock.
 ///
@@ -34,7 +38,7 @@ static COUNTER_PERIOD_FS: core::sync::atomic::AtomicU64 = core::sync::atomic::At
 /// interrupt line to do it.
 pub fn set_counter(address: usize, period_fs: u32) {
     if address != 0 && period_fs != 0 {
-        COUNTER_PERIOD_FS.store(period_fs as u64, core::sync::atomic::Ordering::Relaxed);
+        COUNTER_PERIOD_FS.store(period_fs, core::sync::atomic::Ordering::Relaxed);
         COUNTER_ADDRESS.store(address, core::sync::atomic::Ordering::Release);
     }
 }
@@ -51,8 +55,29 @@ pub fn micros() -> Option<u64> {
         return None;
     }
     // SAFETY: the address is that of a memory mapped counter, registered by the device that maps
-    // it, and the read is 8 bytes wide, which is the width of every hpet main counter.
+    // it, and the read below is 8 bytes wide, which is the width of every hpet main counter.
+    #[cfg(target_pointer_width = "64")]
     let ticks = unsafe { core::ptr::read_volatile(address as *const u64) };
+    #[cfg(target_pointer_width = "32")]
+    let ticks = {
+        // Here an 8 byte read is two 4 byte loads with nothing between them, so the halves are
+        // taken around a second reading of the high one: when both agree the pair belongs together.
+        // Only the low half can roll over underneath a reader, which is why one retry settles it, and
+        // the counter only ever rises, so the loop cannot spin on a counter that has stopped.
+        let low = address as *const u32;
+        // SAFETY: the counter is 8 bytes wide and 8 byte aligned, so the word after it is its high
+        // half, and every read is of memory the registering device mapped.
+        unsafe {
+            let high = low.add(1);
+            loop {
+                let before = core::ptr::read_volatile(high);
+                let low = core::ptr::read_volatile(low);
+                if core::ptr::read_volatile(high) == before {
+                    break ((before as u64) << 32) | low as u64;
+                }
+            }
+        }
+    };
     // Multiplied in the wider type so that the product cannot overflow before the division,
     // which on a 100 MHz counter would happen a little over five hours after boot.
     Some(((ticks as u128 * period as u128) / 1_000_000_000) as u64)

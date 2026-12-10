@@ -68,6 +68,39 @@ macro_rules! net_print_sync {
     };
 }
 
+/// Report one frame this machine sent or received, when the machine was built to dump frames.
+///
+/// [net_print!] is switched by `DEBUG_PRINT`, which the kernel turns on for the whole machine, so
+/// it prints whether or not anybody is reading. A frame dump is different in kind: it is once per
+/// frame, it is hundreds of characters, and on the receive path the time spent writing it is time
+/// in which no frame is coming off the adapter. Whether that trade is worth making belongs to the
+/// machine rather than to the code, so it is decided while the kernel is built: the check expands
+/// to `true` or `false` at compile time, and a machine that does not ask for frame dumps neither
+/// pays for the formatting nor carries it.
+///
+/// Anything worth reading once per frame on every machine - a dropped datagram, a bad checksum, a
+/// frame that could not be parsed - stays on [net_print!] instead.
+macro_rules! frame_print {
+    ($($arg:tt)*) => {
+        if doors_macros::config_check_equals!(net_frame_prints, "true")
+            && crate::DEBUG_PRINT.load(core::sync::atomic::Ordering::SeqCst)
+        {
+            crate::VGA.print_str_async(&alloc::format!($($arg)*)).await;
+        }
+    };
+}
+
+/// Synchronous counterpart of [frame_print!], for the packet builders.
+macro_rules! frame_print_sync {
+    ($($arg:tt)*) => {
+        if doors_macros::config_check_equals!(net_frame_prints, "true")
+            && crate::DEBUG_PRINT.load(core::sync::atomic::Ordering::SeqCst)
+        {
+            crate::VGA.print_str(&alloc::format!($($arg)*));
+        }
+    };
+}
+
 /// The ipv4 address of the interface, as the four octets used on the wire.
 ///
 /// There is no address configuration mechanism yet: there is no dhcp client, and the machine
@@ -765,19 +798,19 @@ pub async fn receive_packets(
         while let Some(packet) = r.next().await {
             if let Ok(ep) = (&packet).try_into() {
                 let ep: RawEthernetFrame = ep;
-                net_print!("Received packet: {:02x?}\r\n", ep);
+                frame_print!("Received packet: {:02x?}\r\n", ep);
                 if let Ok(df) = (&ep).try_into() {
                     let df: EthernetFrame = df;
                     // The receiver is programmed to pass broadcast and all multicast, so frames
                     // for another station's unicast address are still filtered here.
                     if df.header.destination != mymac && !df.header.destination.is_group() {
-                        net_print!("Received frame for another link address\r\n");
+                        frame_print!("Received frame for another link address\r\n");
                         continue;
                     }
                     match df.contents {
                         PacketReference::Ipv4(ipv4_packet) => {
                             if !is_for_us(ipv4_packet.header.destination) {
-                                net_print!("Received ip packet for another address\r\n");
+                                frame_print!("Received ip packet for another address\r\n");
                                 continue;
                             }
                             match ipv4_packet.data {
@@ -832,7 +865,7 @@ pub async fn receive_packets(
                                     }
                                 }
                                 _ => {
-                                    net_print!(
+                                    frame_print!(
                                         "Received unhandled ip packet: {:02x?}\r\n",
                                         ipv4_packet.header
                                     );
@@ -840,11 +873,11 @@ pub async fn receive_packets(
                             }
                         }
                         PacketReference::Arp(arp) => {
-                            net_print!("Received arp packet: {:02x?}\r\n", arp);
+                            frame_print!("Received arp packet: {:02x?}\r\n", arp);
                             if arp.operation == 2 {
                                 if let Some(ip) = arp.get_sender_protocol_address() {
                                     if let Some(mac) = arp.get_sender_mac_address() {
-                                        net_print!("Recorded {} at {:?}\r\n", ip, mac);
+                                        frame_print!("Recorded {} at {:?}\r\n", ip, mac);
                                         IP_TO_MAC_TABLE.sync_lock().insert(ip, mac);
                                     }
                                 }
@@ -884,7 +917,7 @@ pub async fn receive_packets(
                             }
                         }
                         PacketReference::Unknown(_) => {
-                            net_print!("Received unknown packet: {:02x?}\r\n", df);
+                            frame_print!("Received unknown packet: {:02x?}\r\n", df);
                         }
                     }
                 } else {
@@ -894,7 +927,7 @@ pub async fn receive_packets(
                     // traffic is being refused has nothing to look at but silence.
                     net_print!("Received a frame whose contents could not be parsed\r\n");
                 }
-                net_print!("Done processing packet\r\n");
+                frame_print!("Done processing packet\r\n");
             } else {
                 net_print!("Received invalid ethernet frame\r\n");
             }
@@ -2219,7 +2252,7 @@ impl Ip4Layer {
         header.destination = destination;
         header.ttl = 40;
         header.total_length = f(&mut header) + header.header_size as u16 * 4;
-        net_print!("Ip4 header {:?}\r\n", header);
+        frame_print!("Ip4 header {:?}\r\n", header);
         self.ethernet
             .send_raw_packet(
                 0x0800,
@@ -2292,7 +2325,7 @@ impl EthernetLayer {
         // descriptor, so the hardware adds a correct one; appending bytes on top of that would put
         // four bytes the receiver cannot account for at the end of every frame.
         self.sender.write(*rp).await;
-        net_print_sync!("QUEUED A PACKET TO SEND\r\n");
+        frame_print_sync!("QUEUED A PACKET TO SEND\r\n");
     }
 
     /// Send a frame without waiting for room on the adapter's transmit queue.
