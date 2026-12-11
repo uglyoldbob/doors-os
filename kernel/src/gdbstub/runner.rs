@@ -7,7 +7,7 @@
 
 use core::num::NonZero;
 
-use alloc::collections::btree_map::BTreeMap;
+use alloc::collections::btree_map::{BTreeMap, Entry};
 use gdbstub::{
     stub::MultiThreadStopReason,
     target::{
@@ -41,9 +41,21 @@ impl DoorsTarget {
 
 impl Drop for DoorsTarget {
     fn drop(&mut self) {
-        for (address, byte) in &self.soft_breaks {
-            let a: &mut u8 = &mut unsafe { *(*address as *mut u8) };
-            *a = *byte;
+        self.restore_breakpoints();
+    }
+}
+
+impl DoorsTarget {
+    /// Put back every instruction this target has replaced with a trap.
+    ///
+    /// A session that ends without the debugger taking its breakpoints back - which is what happens
+    /// when it asks for a `continue` this stub cannot carry out - would otherwise leave the kernel's
+    /// own text patched for the rest of the boot, with whatever executes that address next walking
+    /// into a breakpoint nobody can service.
+    fn restore_breakpoints(&mut self) {
+        for (address, byte) in core::mem::take(&mut self.soft_breaks) {
+            // Written volatile and through a raw pointer for the same reason as the patching below.
+            unsafe { (address as *mut u8).write_volatile(byte) };
         }
     }
 }
@@ -106,10 +118,20 @@ impl gdbstub::target::ext::breakpoints::SwBreakpoint for DoorsTarget {
     ) -> gdbstub::target::TargetResult<bool, Self> {
         use crate::kernel::SystemTrait;
         if let Some(b_byte) = crate::SYSTEM.read().breakpoint() {
-            let a: &u8 = &unsafe { *(addr as *const u8) };
-            let old_byte = *a;
-            unsafe { *(addr as *mut u8) = b_byte };
-            self.soft_breaks.insert(addr as usize, old_byte);
+            // Every access here is volatile and through a raw pointer rather than through a
+            // reference. This is the kernel's own text: nothing the compiler can see aliases it, so
+            // a plain reference lets it treat the byte as constant across these calls - the store
+            // that undoes a patch was optimised out exactly that way, leaving the trap instruction
+            // in place after the debugger had been told it was removed.
+            let old_byte = unsafe { (addr as *const u8).read_volatile() };
+            // Only the first patch of an address may record what to put back. A session that ends
+            // without removing its breakpoints leaves the trap instruction in memory (this target
+            // outlives every session, so the patch is still tracked), and reading that byte as the
+            // original would make it unrecoverable.
+            if let Entry::Vacant(slot) = self.soft_breaks.entry(addr as usize) {
+                slot.insert(old_byte);
+            }
+            unsafe { (addr as *mut u8).write_volatile(b_byte) };
             Ok(true)
         } else {
             Ok(false)
@@ -122,8 +144,9 @@ impl gdbstub::target::ext::breakpoints::SwBreakpoint for DoorsTarget {
         _kind: <Self::Arch as gdbstub::arch::Arch>::BreakpointKind,
     ) -> gdbstub::target::TargetResult<bool, Self> {
         if let Some((address, instruction_byte)) = self.soft_breaks.remove_entry(&(addr as usize)) {
-            let a: &mut u8 = &mut unsafe { *(address as *mut u8) };
-            *a = instruction_byte;
+            // Volatile and raw, as in [Self::add_sw_breakpoint]: the byte being put back belongs to
+            // code the compiler has no model for.
+            unsafe { (address as *mut u8).write_volatile(instruction_byte) };
             Ok(true)
         } else {
             Ok(false)
@@ -444,6 +467,8 @@ pub fn sync_run() {
         if let Some(c) = crate::kernel::SERIAL.take_device(1) {
             let gdbstub = gdbstub::stub::GdbStub::new(c);
             let _ = gdbstub.run_blocking::<GdbstubBlockingEventLoop>(&mut target);
+            // The debugger is gone: nothing is coming to service a trap left in the kernel's text.
+            target.restore_breakpoints();
         } else {
             break;
         }
@@ -453,6 +478,17 @@ pub fn sync_run() {
 /// The tcp port the gdbstub listens on when it is run over the network.
 #[doors_macros::config_check_equals_attr(network, "true")]
 const TCP_GDB_PORT: u16 = 1234;
+
+/// The packet buffer a session is given, which bounds both directions of one request.
+///
+/// The tcp send queue in [crate::modules::network::tcp] is sized from this, because the stub escapes
+/// every `$`, `}` and `#` as it writes a reply, so a full buffer becomes up to twice as many bytes on
+/// the wire, and a byte the connection refuses to queue ends the session. It has to stay big enough
+/// for the largest reply a debugger asks for by hand, which is the whole register set: this kernel's
+/// [super::x86] core registers run to about 540 bytes, just over a thousand of the hex digits a
+/// reply carries.
+#[doors_macros::config_check_equals_attr(network, "true")]
+const GDB_PACKET_BUFFER_SIZE: usize = 2048;
 
 /// Asynchronously run the gdb stub over a tcp connection.
 ///
@@ -494,7 +530,20 @@ pub async fn run_tcp() {
         crate::VGA
             .print_str_async("A gdbstub tcp session started\r\n")
             .await;
-        let gdbstub = gdbstub::stub::GdbStub::new(connection);
+        let gdbstub = match gdbstub::stub::GdbStub::builder(connection)
+            .packet_buffer_size(GDB_PACKET_BUFFER_SIZE)
+            .build()
+        {
+            Ok(gdbstub) => gdbstub,
+            Err(e) => {
+                crate::VGA
+                    .print_str_async(&alloc::format!(
+                        "Gdbstub tcp session could not start {e:?}\r\n"
+                    ))
+                    .await;
+                continue;
+            }
+        };
         let gdb = gdbstub.run_state_machine(&mut target);
         let mut gdb = match gdb {
             Ok(gdb) => gdb,
@@ -536,6 +585,9 @@ pub async fn run_tcp() {
                 gdbstub::stub::state_machine::GdbStubStateMachine::Disconnected(_gdb) => break,
             };
         }
+        // The session is over, whether the debugger detached, hung up, or asked for something this
+        // stub cannot do, and anything still patched is a trap no one is coming to service.
+        target.restore_breakpoints();
         crate::VGA
             .print_str_async("A gdbstub tcp session ended\r\n")
             .await;
@@ -589,5 +641,7 @@ pub async fn run() {
                 gdbstub::stub::state_machine::GdbStubStateMachine::Disconnected(_gdb) => break,
             };
         }
+        // As in [run_tcp]: the debugger has gone, so put back anything it left patched.
+        target.restore_breakpoints();
     }
 }

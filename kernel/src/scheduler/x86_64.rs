@@ -87,6 +87,57 @@ pub struct StackContext {
 /// The size of the stack for new tasks, in number of stack entries, not bytes.
 const STACK_SIZE: usize = 1024;
 
+/// The byte offsets, measured from the stack pointer a task saves in [Context::rsp], of the
+/// registers left on that task's stack.
+///
+/// This is the frame [super::Task::new] builds, which is the layout the kernel itself defines: the
+/// scheduler's swap lands on [thread_wrapper] at offset 0, which unwinds the six callee-saved
+/// registers, and the mocked return into the interrupt entry leaves the register block that
+/// [irq_finisher] pops followed by the iret frame. A task that has not been switched away from yet
+/// still has exactly this on its stack, because nothing has overwritten it.
+///
+/// A task that a tick did preempt has the same register block, but above the scheduler and timer
+/// frames that led to the switch, so its distance from the saved stack pointer depends on how the
+/// compiler laid out those calls. Nothing here can follow that reliably, which is why the accesses
+/// are bounds checked and why the values reported for a preempted task may be the stale contents of
+/// the region rather than its registers.
+mod frame {
+    /// rbx register, pushed by the swap.
+    pub const RBX: u64 = 8;
+    /// r12 register, pushed by the swap. r13 is not on the stack; it lives in [super::Context].
+    pub const R12: u64 = 16;
+    /// r14 register, pushed by the swap.
+    pub const R14: u64 = 32;
+    /// r15 register, pushed by the swap.
+    pub const R15: u64 = 40;
+    /// Start of the register block the interrupt entry pushes.
+    pub const RAX: u64 = 72;
+    /// rcx register.
+    pub const RCX: u64 = 80;
+    /// rdx register.
+    pub const RDX: u64 = 88;
+    /// rsi register.
+    pub const RSI: u64 = 96;
+    /// rdi register.
+    pub const RDI: u64 = 104;
+    /// r8 register.
+    pub const R8: u64 = 112;
+    /// r9 register.
+    pub const R9: u64 = 120;
+    /// r10 register.
+    pub const R10: u64 = 128;
+    /// r11 register.
+    pub const R11: u64 = 136;
+    /// rbp register, the last one pushed before the iret frame.
+    pub const RBP: u64 = 144;
+    /// rip register, the first word of the iret frame.
+    pub const RIP: u64 = 152;
+    /// rflags register, the third word of the iret frame.
+    pub const RFLAGS: u64 = 168;
+    /// The last byte of the frame, used to check that it is all present.
+    pub const END: u64 = 176;
+}
+
 impl super::Task {
     /// Create a new task
     pub fn new(ptd: PageTableData, f: fn()) -> Self {
@@ -157,54 +208,72 @@ impl super::Task {
 
 impl Context {
     /// Write registers into the stack for a thread context
-    pub fn stack_write(&self, stack: &mut Stack, regs: &X86_64CoreRegs) {
-        let rsp = self.rsp + 0x70;
-        stack.update(rsp + 16, regs.regs[12]);
-        stack.update(rsp + 24, regs.regs[13]);
-        stack.update(rsp + 32, regs.regs[14]);
-        stack.update(rsp + 40, regs.regs[15]);
-        let rsp = self.rsp + 0x70 + 0x68 + 48 + 16 + 8 + 0x48;
-        stack.update(rsp, regs.regs[0]);
-        stack.update(rsp + 8, regs.regs[2]);
-        stack.update(rsp + 16, regs.regs[3]);
-        stack.update(rsp + 24, regs.regs[4]);
-        stack.update(rsp + 32, regs.regs[5]);
-        stack.update(rsp + 40, regs.regs[8]);
-        stack.update(rsp + 48, regs.regs[9]);
-        stack.update(rsp + 56, regs.regs[10]);
-        stack.update(rsp + 64, regs.regs[11]);
-        stack.update(rsp + 72, regs.regs[12]);
-        stack.update(rsp + 128, regs.rip);
-        stack.update(rsp + 136, regs.eflags as u64);
+    ///
+    /// Fails without writing anything when the frame the debugger's stack pointer describes is not
+    /// entirely inside this task's stack. A debugger names a task by id and asks for these writes,
+    /// and the stack pointer it returns may be one it read from a preempted task, so writing
+    /// wherever the offsets land would corrupt the heap the stack was allocated from.
+    ///
+    /// The frame is written relative to the stack pointer supplied here rather than the saved one,
+    /// because that pointer is what the next switch restores, and the registers restored with it are
+    /// only the ones the task will actually resume with if both describe the same frame.
+    pub fn stack_write(&mut self, stack: &mut Stack, regs: &X86_64CoreRegs) -> Result<(), ()> {
+        let rsp = regs.regs[7];
+        if !stack.covers(rsp, frame::END) {
+            return Err(());
+        }
+        // The six callee-saved registers the swap pushes, of which r13 is not one of them: the swap
+        // keeps it in the context itself, where thread_restore loads it from.
+        stack.update(rsp + frame::RBX, regs.regs[1]);
+        stack.update(rsp + frame::R12, regs.regs[12]);
+        stack.update(rsp + frame::R14, regs.regs[14]);
+        stack.update(rsp + frame::R15, regs.regs[15]);
+        // The block the interrupt entry pushes, then the iret frame.
+        stack.update(rsp + frame::RAX, regs.regs[0]);
+        stack.update(rsp + frame::RCX, regs.regs[2]);
+        stack.update(rsp + frame::RDX, regs.regs[3]);
+        stack.update(rsp + frame::RSI, regs.regs[4]);
+        stack.update(rsp + frame::RDI, regs.regs[5]);
+        stack.update(rsp + frame::R8, regs.regs[8]);
+        stack.update(rsp + frame::R9, regs.regs[9]);
+        stack.update(rsp + frame::R10, regs.regs[10]);
+        stack.update(rsp + frame::R11, regs.regs[11]);
+        stack.update(rsp + frame::RBP, regs.regs[6]);
+        stack.update(rsp + frame::RIP, regs.rip);
+        stack.update(rsp + frame::RFLAGS, regs.eflags as u64);
+        self.r13 = regs.regs[13];
+        self.rsp = rsp;
+        Ok(())
     }
 
     /// Read registers from the stack for a thread context
-    pub fn stack_read(&self, stack: &Stack) -> (&Context, StackContext) {
+    ///
+    /// Returns [None] when the frame the saved stack pointer describes is not entirely inside this
+    /// task's stack, which means the pointer is not one the scheduler left there.
+    pub fn stack_read(&self, stack: &Stack) -> Option<(&Context, StackContext)> {
+        if !stack.covers(self.rsp, frame::END) {
+            return None;
+        }
         let mut sc = StackContext::default();
-        let rsp = self.rsp + 0x70;
-        //let rbx = stack.reference(rsp);
-        sc.rbx = stack.reference(rsp + 16);
-        sc.r12 = stack.reference(rsp + 24);
-        sc.r14 = stack.reference(rsp + 32);
-        sc.r15 = stack.reference(rsp + 40);
-        //sc.rbp = stack.reference(rsp + 48);
-        //let rsp = con.rsp + 0x120 + 56;
-        //let rbx = stack.reference(rsp + 8);
-        //sc.rbp = stack.reference(rsp + 16);
-        let rsp = self.rsp + 0x70 + 48 + 0x58 + 8 + 16 + 24;
-        sc.rax = stack.reference(rsp);
-        sc.rcx = stack.reference(rsp + 8);
-        sc.rdx = stack.reference(rsp + 16);
-        sc.rsi = stack.reference(rsp + 24);
-        sc.rdi = stack.reference(rsp + 32);
-        sc.r8 = stack.reference(rsp + 40);
-        sc.r9 = stack.reference(rsp + 48);
-        sc.r10 = stack.reference(rsp + 56);
-        sc.r11 = stack.reference(rsp + 64);
-        sc.rbp = stack.reference(rsp + 72);
-        sc.rip = stack.reference(rsp + 128);
-        sc.rflags = stack.reference(rsp + 136);
-        (self, sc)
+        // The six callee-saved registers the swap pushes. r13 comes from the context itself.
+        sc.rbx = stack.reference(self.rsp + frame::RBX);
+        sc.r12 = stack.reference(self.rsp + frame::R12);
+        sc.r14 = stack.reference(self.rsp + frame::R14);
+        sc.r15 = stack.reference(self.rsp + frame::R15);
+        // The block the interrupt entry pushes, then the iret frame.
+        sc.rax = stack.reference(self.rsp + frame::RAX);
+        sc.rcx = stack.reference(self.rsp + frame::RCX);
+        sc.rdx = stack.reference(self.rsp + frame::RDX);
+        sc.rsi = stack.reference(self.rsp + frame::RSI);
+        sc.rdi = stack.reference(self.rsp + frame::RDI);
+        sc.r8 = stack.reference(self.rsp + frame::R8);
+        sc.r9 = stack.reference(self.rsp + frame::R9);
+        sc.r10 = stack.reference(self.rsp + frame::R10);
+        sc.r11 = stack.reference(self.rsp + frame::R11);
+        sc.rbp = stack.reference(self.rsp + frame::RBP);
+        sc.rip = stack.reference(self.rsp + frame::RIP);
+        sc.rflags = stack.reference(self.rsp + frame::RFLAGS);
+        Some((self, sc))
     }
 
     /// Saves thread context that is not already on the stack, and the thread stack pointer
@@ -258,6 +327,22 @@ impl Stack {
     fn reference(&self, addr: u64) -> u64 {
         let a = addr as *const u64;
         unsafe { *a }
+    }
+
+    /// Whether `len` bytes at an absolute address all lie inside this stack's storage.
+    ///
+    /// A saved stack pointer is only a number, and a debugger can name any task, so the region a
+    /// frame is read from or written to has to be checked rather than trusted: an address past the
+    /// end of the stack reaches whatever the allocator handed out next, and writing there corrupts
+    /// it. The arithmetic is checked because an address near the top of the address space would
+    /// otherwise wrap into a range that looks like it fits.
+    fn covers(&self, addr: u64, len: u64) -> bool {
+        let start = crate::slice_address(&self.data) as u64;
+        let size = (self.data.len() * core::mem::size_of::<u64>()) as u64;
+        match addr.checked_sub(start) {
+            Some(offset) => matches!(offset.checked_add(len), Some(end) if end <= size),
+            None => false,
+        }
     }
 
     /// Update an item on the stack to the given value

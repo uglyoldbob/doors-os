@@ -62,7 +62,7 @@ disassembly    = true
 [kernel_config]                          # forwarded verbatim to kernel/config.toml
 machine_name = "pc64"
 acpi = true
-gdbstub = false        # must be true for `make gdb` (kernel-side gdbstub)
+gdbstub = false        # true => kernel gdbstub: serial (`make gdb`), or tcp:1234 when network is on
 mm_debug = false
 test = false           # true => the self-test kernel variety
 network = true         # must be true whenever a network module is listed
@@ -193,9 +193,40 @@ toolchains (`kernel/rust-toolchain.toml` → nightly, `user/rust-toolchain.toml`
   every run. Do not run it casually on someone's machine.
 - **Serial/network indices are host-specific.** If you change `local_config.toml` list
   order, every `configs/*.toml` pointing at those indexes silently changes meaning.
-- **Two different debug paths for QEMU.** `make debug` + `make debug2` attach gdb to QEMU's
+- **Three different debug paths for QEMU.** `make debug` + `make debug2` attach gdb to QEMU's
   gdbserver (`:1234`); `make gdb` attaches to the *kernel's own* gdbstub, which is exposed
   as a `TcpServer` serial port (`:12345`) and requires `gdbstub = true` in `[kernel_config]`.
+  That serial stub is only spawned when `network = false`. With the network on, the stub is served
+  instead by the kernel's own tcp stack on port `1234` of the hardcoded address `11.11.11.12`
+  (`gdbstub::run_tcp`), so `make gdb`'s `target remote :12345` then connects to a port nobody is
+  talking on. Reach the tcp stub through a tap on `11.11.11.0/24`, or by hand with
+  `-netdev user,net=11.11.11.0/24,host=11.11.11.1,hostfwd=tcp:127.0.0.1:1234-11.11.11.12:1234`
+  and `target remote 127.0.0.1:1234`. `configs/pc32_qemu.toml` already sets `gdbstub = true`; the
+  pc64 qemu configs do not. `gdbstub_tcp_test.sh` drives that setup headlessly (attach, registers,
+  memory, breakpoint insert, reconnect) and checks the serial log for a panic after each session.
+- **The stub cannot run the target.** `continue`/`vCont` move gdbstub to its Running state, which is
+  not wired up (nothing stops the kernel, and no trap is ever reported), so the session ends and gdb
+  says "Remote connection closed". gdb only writes software breakpoints when it runs the target, so
+  a `break` followed by `continue` patches a `0xCC` into kernel text on the way out; every session
+  loop calls `DoorsTarget::restore_breakpoints()` to put it back. Keep that: the breakpoint exception
+  handler has nothing to report a trap to, and halts the machine if one is ever reached.
+- **Per-connection tcp memory is tight, so queue counts are not free.** `SEND_QUEUE_SIZE` and
+  `RECEIVE_QUEUE_SIZE` in `modules/network/tcp.rs` are element counts of a `crossbeam` array queue,
+  whose slots carry an atomic stamp beside the value, so an element costs 16 bytes, and all three
+  queues of a connection are allocated when it opens. The current 8192 + 4096 is ~192 KB per
+  connection; the 32768 + 32768 it used to be is ~1 MB, which the backing allocator cannot always
+  produce on the `-m 8` machines the qemu line asks for, and the failure surfaces mid-session as an
+  allocation panic (`KERNEL PANIC .../alloc.rs:...`). `SEND_QUEUE_SIZE` has to stay above twice
+  `GDB_PACKET_BUFFER_SIZE` in `gdbstub/runner.rs`, because the stub escapes its replies as it writes
+  them and a byte the send queue refuses ends the session.
+- **A suspended task's registers are only honest for a task that has never been switched away from.**
+  `Context::stack_read`/`stack_write` (`scheduler/x86_64.rs`, `scheduler/x86.rs`) use offsets measured
+  from the saved stack pointer, which is the frame `Task::new` builds and `thread_wrapper` /
+  `irq_finisher` unwind. In a task a tick did preempt, the same register block sits above the scheduler
+  and timer frames that led to the switch, so its distance from the saved pointer depends on how the
+  compiler laid out those calls. Both accesses are bounds checked against the task's own stack and fail
+  rather than reaching past it - before that, a debugger writing registers could corrupt the heap the
+  stack came from and take the machine down, and reads returned unrelated memory.
 - **Disk-image prerequisites.** CD images need `grub-mkrescue` (+ `xorriso`, `mtools`) and
   `rust-strip` on `PATH`; PXE/network images need `grub-mknetdir` and a valid `grub_source`
   in `local_config.toml` (e.g. `/usr/lib/grub/i386-pc`). Network images also need

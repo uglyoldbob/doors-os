@@ -60,6 +60,40 @@ pub struct StackContext {
 /// The size of the stack for new tasks, in number of stack entries, not bytes.
 const STACK_SIZE: usize = 1024;
 
+/// The byte offsets, measured from the stack pointer a task saves in [Context::esp], of the
+/// registers left on that task's stack.
+///
+/// This is the frame [super::Task::new] builds and [irq_finisher] unwinds, and it is what a task
+/// that has not been switched away from yet still has on its stack.
+///
+/// A task that a tick did preempt has the same block, but above the scheduler and timer frames that
+/// led to the switch, so its distance from the saved stack pointer depends on how the compiler laid
+/// out those calls. Nothing here can follow that reliably, which is why the accesses are bounds
+/// checked and why the values reported for a preempted task may be the stale contents of the region
+/// rather than its registers.
+mod frame {
+    /// ebx register, pushed by the swap.
+    pub const EBX: u32 = 4;
+    /// Start of the register block the interrupt entry pushes.
+    pub const EAX: u32 = 8;
+    /// ecx register.
+    pub const ECX: u32 = 12;
+    /// edx register.
+    pub const EDX: u32 = 16;
+    /// esi register.
+    pub const ESI: u32 = 20;
+    /// edi register.
+    pub const EDI: u32 = 24;
+    /// ebp register, the last one pushed before the iret frame.
+    pub const EBP: u32 = 28;
+    /// eip register, the first word of the iret frame.
+    pub const EIP: u32 = 32;
+    /// eflags register, the third word of the iret frame.
+    pub const EFLAGS: u32 = 40;
+    /// The last byte of the frame, used to check that it is all present.
+    pub const END: u32 = 44;
+}
+
 impl super::Task {
     /// Create a new task
     pub fn new(ptd: PageTableData, f: fn()) -> Self {
@@ -109,37 +143,48 @@ impl super::Task {
 
 impl Context {
     /// Write registers into the stack for a thread context
-    pub fn stack_write(&self, stack: &mut Stack, regs: &X86CoreRegs) {
-        //let rsp = self.esp + 0x120;
-        let rsp = self.esp + 0x120 + 96 + 56 + 24;
-        stack.update(rsp, regs.eax);
-        stack.update(rsp + 8, regs.ecx);
-        stack.update(rsp + 16, regs.edx);
-        stack.update(rsp + 24, regs.esi);
-        stack.update(rsp + 32, regs.edi);
-        stack.update(rsp + 128, regs.eip);
-        stack.update(rsp + 136, regs.eflags as u32);
+    ///
+    /// Fails without writing anything when the frame the debugger's stack pointer describes is not
+    /// entirely inside this task's stack, because writing wherever the offsets land would corrupt
+    /// the heap the stack was allocated from. The frame is written relative to the stack pointer
+    /// supplied here rather than the saved one, since that pointer is what the next switch restores.
+    pub fn stack_write(&mut self, stack: &mut Stack, regs: &X86CoreRegs) -> Result<(), ()> {
+        let esp = regs.esp;
+        if !stack.covers(esp, frame::END) {
+            return Err(());
+        }
+        stack.update(esp + frame::EBX, regs.ebx);
+        stack.update(esp + frame::EAX, regs.eax);
+        stack.update(esp + frame::ECX, regs.ecx);
+        stack.update(esp + frame::EDX, regs.edx);
+        stack.update(esp + frame::ESI, regs.esi);
+        stack.update(esp + frame::EDI, regs.edi);
+        stack.update(esp + frame::EBP, regs.ebp);
+        stack.update(esp + frame::EIP, regs.eip);
+        stack.update(esp + frame::EFLAGS, regs.eflags as u32);
+        self.esp = esp;
+        Ok(())
     }
 
     /// Read registers from the stack for a thread context
-    pub fn stack_read(&self, stack: &Stack) -> (&Context, StackContext) {
+    ///
+    /// Returns [None] when the frame the saved stack pointer describes is not entirely inside this
+    /// task's stack, which means the pointer is not one the scheduler left there.
+    pub fn stack_read(&self, stack: &Stack) -> Option<(&Context, StackContext)> {
+        if !stack.covers(self.esp, frame::END) {
+            return None;
+        }
         let mut sc = StackContext::default();
-        //let rsp = self.esp + 0x120;
-        //let rbx = stack.reference(rsp);
-        //sc.rbp = stack.reference(rsp + 40);
-        //let rsp = con.rsp + 0x120 + 56;
-        //let rbx = stack.reference(rsp + 8);
-        //sc.rbp = stack.reference(rsp + 16);
-        let rsp = self.esp + 0x120 + 96 + 56 + 24;
-        sc.eax = stack.reference(rsp);
-        sc.ecx = stack.reference(rsp + 8);
-        sc.edx = stack.reference(rsp + 16);
-        sc.esi = stack.reference(rsp + 24);
-        sc.edi = stack.reference(rsp + 32);
-        sc.ebp = stack.reference(rsp + 72);
-        sc.eip = stack.reference(rsp + 128);
-        sc.eflags = stack.reference(rsp + 136);
-        (self, sc)
+        sc.ebx = stack.reference(self.esp + frame::EBX);
+        sc.eax = stack.reference(self.esp + frame::EAX);
+        sc.ecx = stack.reference(self.esp + frame::ECX);
+        sc.edx = stack.reference(self.esp + frame::EDX);
+        sc.esi = stack.reference(self.esp + frame::ESI);
+        sc.edi = stack.reference(self.esp + frame::EDI);
+        sc.ebp = stack.reference(self.esp + frame::EBP);
+        sc.eip = stack.reference(self.esp + frame::EIP);
+        sc.eflags = stack.reference(self.esp + frame::EFLAGS);
+        Some((self, sc))
     }
 
     /// Restores thread context not on the stack, and the thread stack pointer
@@ -193,6 +238,22 @@ impl Stack {
     fn reference(&self, addr: u32) -> u32 {
         let a = addr as *const u32;
         unsafe { *a }
+    }
+
+    /// Whether `len` bytes at an absolute address all lie inside this stack's storage.
+    ///
+    /// A saved stack pointer is only a number, and a debugger can name any task, so the region a
+    /// frame is read from or written to has to be checked rather than trusted: an address past the
+    /// end of the stack reaches whatever the allocator handed out next, and writing there corrupts
+    /// it. The arithmetic is checked because an address near the top of the address space would
+    /// otherwise wrap into a range that looks like it fits.
+    fn covers(&self, addr: u32, len: u32) -> bool {
+        let start = crate::slice_address(&self.data) as u32;
+        let size = (self.data.len() * core::mem::size_of::<u32>()) as u32;
+        match addr.checked_sub(start) {
+            Some(offset) => matches!(offset.checked_add(len), Some(end) if end <= size),
+            None => false,
+        }
     }
 
     /// Update an item on the stack to the given value

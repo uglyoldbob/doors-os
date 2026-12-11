@@ -158,7 +158,11 @@ extern "C" fn task_stuck() -> ! {
 
 impl Context {
     /// Read registers from the stack for a thread context
-    pub fn stack_read(&self, stack: &Stack) -> (&Context, StackContext) {
+    ///
+    /// The [Option] is the shape the shared [super::Task::examine_stack] expects: it reports whether
+    /// a frame could be interpreted at all. This one always can, because the exception entry leaves
+    /// the block at a fixed distance from the saved stack pointer.
+    pub fn stack_read(&self, stack: &Stack) -> Option<(&Context, StackContext)> {
         let mut sc = StackContext::default();
         // The stack pointer points at the dummy slot, so the callee saved block the entry stub
         // pushed sits directly above it.
@@ -182,7 +186,7 @@ impl Context {
         sc.lr = stack.reference(hw + 20);
         sc.pc = stack.reference(hw + 24);
         sc.psr = stack.reference(hw + 28);
-        (self, sc)
+        Some((self, sc))
     }
 
     /// Restores thread context not on the stack, and the thread stack pointer.

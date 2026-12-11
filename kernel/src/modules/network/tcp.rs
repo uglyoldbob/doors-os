@@ -62,13 +62,32 @@ const MSS: usize = 1460;
 const INBOUND_QUEUE_SIZE: usize = 64;
 /// The size of the queue of bytes written but not transmitted, which must exceed the largest reply
 /// the application builds in one synchronous go.
-const SEND_QUEUE_SIZE: usize = 32768;
+///
+/// The gdbstub is the application that comes closest: it writes a whole reply without yielding, and
+/// escapes every `$`, `}` and `#` in it on the way out, so the bytes it puts on the connection are
+/// up to twice its packet buffer. [crate::gdbstub] sizes that buffer so that this queue holds the
+/// worst case with room to spare, because a write this queue refuses ends the debug session.
+///
+/// The count cannot simply be raised to make that easier. A queue is a `crossbeam` array queue,
+/// whose slots carry an atomic stamp next to the value, so a byte of capacity costs sixteen of them:
+/// this queue is 128 KB and the received one below is 64 KB, and both belong to every connection.
+/// Machines like the 8 MB one the generated qemu line asks for cannot spare much more than that per
+/// connection, which is what these numbers were too large for.
+const SEND_QUEUE_SIZE: usize = 8192;
 /// The size of the queue of received bytes waiting to be read.
-const RECEIVE_QUEUE_SIZE: usize = 32768;
+///
+/// The debugger's requests are bounded by the same packet buffer as the replies, and a queue full of
+/// unread bytes only means the receive window closes until the application reads them.
+const RECEIVE_QUEUE_SIZE: usize = 4096;
 /// The receive window advertised to the peer, which matches the buffering above.
 const ADVERTISED_WINDOW: u16 = RECEIVE_QUEUE_SIZE as u16;
 /// The size of the queue of connections waiting to be accepted.
 const ACCEPT_QUEUE_SIZE: usize = 8;
+/// The size of the queue a dropped [TcpStream] signals its connection task on.
+///
+/// One element is enough and it is never drained in bulk: the task only needs to wake, and the flag
+/// the stream already cleared tells it why.
+const HANGUP_QUEUE_SIZE: usize = 1;
 /// Milliseconds an unacknowledged segment waits for an answer before it is retransmitted.
 ///
 /// Measured against a counter rather than counted in scheduler yields, for the reason given on the
@@ -256,7 +275,9 @@ impl Drop for TcpListener {
 /// A connected tcp stream, the established side of a connection.
 ///
 /// Bytes written through the [gdbstub::conn::Connection] implementation are transmitted by the
-/// connection task; [TcpStream::read] hands back received bytes. Dropping it sends a finish.
+/// connection task; [TcpStream::read] hands back received bytes. Dropping it sends a finish: the
+/// task servicing the connection is woken by [TcpStream::hangup] because no queue it reads can
+/// otherwise tell it that the application has gone.
 pub struct TcpStream {
     /// The queue the task reads transmitted bytes from.
     out: StreamWriter<u8>,
@@ -264,6 +285,8 @@ pub struct TcpStream {
     received: StreamReader<Received>,
     /// Whether the task still considers the connection live.
     alive: Arc<AtomicBool>,
+    /// The queue the connection task waits on to learn that this stream has been dropped.
+    hangup: StreamWriter<()>,
 }
 
 impl TcpStream {
@@ -285,6 +308,11 @@ impl TcpStream {
 impl Drop for TcpStream {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::SeqCst);
+        // The connection task may be parked waiting for a byte that will now never arrive, so it has
+        // to be woken by something. Only this queue can do it: the flag above is invisible to a task
+        // that is asleep, and dropping the write ends of the others says nothing, because the task
+        // holds one of its own.
+        let _ = self.hangup.try_write(());
     }
 }
 
@@ -319,6 +347,7 @@ pub async fn connect(address: IpAddr, port: u16) -> Result<TcpStream, TcpError> 
     let (segment_reader, segment_writer) = new_stream(INBOUND_QUEUE_SIZE, 2);
     let (out_reader, out_writer) = new_stream(SEND_QUEUE_SIZE, 2);
     let (received_reader, received_writer) = new_stream(RECEIVE_QUEUE_SIZE, 2);
+    let (hangup_reader, hangup_writer) = new_stream::<()>(HANGUP_QUEUE_SIZE, 2);
     let alive = Arc::new(AtomicBool::new(true));
     match TCP_CONNECTIONS.sync_lock().entry(key) {
         Entry::Vacant(slot) => slot.insert(segment_writer),
@@ -335,6 +364,7 @@ pub async fn connect(address: IpAddr, port: u16) -> Result<TcpStream, TcpError> 
         out_reader,
         out_writer: out_writer.clone(),
         received_writer,
+        hangup_reader,
         alive: alive.clone(),
         ethernet,
     }))
@@ -343,6 +373,7 @@ pub async fn connect(address: IpAddr, port: u16) -> Result<TcpStream, TcpError> 
         out: out_writer,
         received: received_reader,
         alive,
+        hangup: hangup_writer,
     })
 }
 
@@ -368,6 +399,8 @@ struct ConnectParams {
     out_writer: StreamWriter<u8>,
     /// The received byte queue write end.
     received_writer: StreamWriter<Received>,
+    /// The queue the stream built in [connect] signals its drop on.
+    hangup_reader: StreamReader<()>,
     /// Shared alive flag.
     alive: Arc<AtomicBool>,
     /// The link layer to send through.
@@ -391,6 +424,10 @@ async fn connect_task(p: ConnectParams) {
             received_reader: None,
             received_writer: p.received_writer,
             alive: p.alive,
+            hangup_reader: p.hangup_reader,
+            // The active side's stream was built in [connect], so there is no stream to hand a write
+            // end to here.
+            hangup_writer: None,
         },
         ethernet: p.ethernet,
         local: p.local,
@@ -483,6 +520,7 @@ fn accept_one(port: u16, request: &Segment, accept: &StreamWriter<TcpStream>) {
     let (segment_reader, segment_writer) = new_stream(INBOUND_QUEUE_SIZE, 2);
     let (out_reader, out_writer) = new_stream(SEND_QUEUE_SIZE, 2);
     let (received_reader, received_writer) = new_stream(RECEIVE_QUEUE_SIZE, 2);
+    let (hangup_reader, hangup_writer) = new_stream::<()>(HANGUP_QUEUE_SIZE, 2);
     match TCP_CONNECTIONS.sync_lock().entry(key) {
         Entry::Vacant(slot) => slot.insert(segment_writer),
         Entry::Occupied(_) => return,
@@ -499,6 +537,8 @@ fn accept_one(port: u16, request: &Segment, accept: &StreamWriter<TcpStream>) {
             received_reader: Some(received_reader),
             received_writer,
             alive: Arc::new(AtomicBool::new(true)),
+            hangup_reader,
+            hangup_writer: Some(hangup_writer),
         },
         // The synchronize was consumed by the listener, so its sequence number has to come from
         // the request rather than being read from the new connection's own queue.
@@ -531,6 +571,12 @@ struct Owner {
     received_writer: StreamWriter<Received>,
     /// Shared with the [TcpStream] so either side ending it closes the connection.
     alive: Arc<AtomicBool>,
+    /// The queue the [TcpStream] writes to when it is dropped, which is the only way a parked task
+    /// learns the application has gone.
+    hangup_reader: StreamReader<()>,
+    /// The write end of [Self::hangup_reader], cloned into the stream this task hands to the
+    /// acceptor. [None] for an active open, whose stream [connect] built before the task started.
+    hangup_writer: Option<StreamWriter<()>>,
 }
 
 /// The numbers an established transfer moves, with the connection that owns them.
@@ -813,11 +859,15 @@ async fn accept_task(owner: Owner, syn: u32, accept: StreamWriter<TcpStream>) {
     }
 
     // Hand the established connection to the acceptor, then move bytes.
-    if let Some(received_reader) = flow.owner.received_reader.take() {
+    if let (Some(received_reader), Some(hangup_writer)) = (
+        flow.owner.received_reader.take(),
+        flow.owner.hangup_writer.clone(),
+    ) {
         let stream = TcpStream {
             out: flow.owner.out_writer.clone(),
             received: received_reader,
             alive: flow.owner.alive.clone(),
+            hangup: hangup_writer,
         };
         // An established connection with no waiting acceptor cannot be surfaced, so the queue
         // refuses it; the peer will close a connection nothing ever reads.
@@ -895,11 +945,23 @@ async fn established(flow: &mut Flow) {
             return;
         }
 
-        // Idle: park until a segment arrives or the application writes. Parking is the point of the
-        // task model, so a quiet open connection costs nothing.
-        match wait_for_activity(&mut flow.owner.segment_reader, &mut flow.owner.out_reader).await {
+        // Idle: park until a segment arrives, the application writes, or the application goes away.
+        // Parking is the point of the task model, so a quiet open connection costs nothing.
+        match wait_for_activity(
+            &mut flow.owner.segment_reader,
+            &mut flow.owner.out_reader,
+            &mut flow.owner.hangup_reader,
+        )
+        .await
+        {
             Activity::Segment(Some(seg)) => flow.handle(&seg).await,
             Activity::Segment(None) => return,
+            Activity::Hangup => {
+                // Marking the connection dead and looping is how the check above the park closes it:
+                // the peer gets the finish that tells it the session is over, and everything this
+                // task owns is released with it.
+                flow.owner.alive.store(false, Ordering::SeqCst);
+            }
             Activity::Byte(byte) => {
                 // The waiter already took this byte off the application's queue to discover that
                 // the queue had anything on it, so put it back before draining the rest.
@@ -924,18 +986,32 @@ enum Activity {
     Segment(Option<Segment>),
     /// The application wrote at least one byte; this is the first of them.
     Byte(u8),
+    /// The application gave the connection up, so nothing will ever be written to it again.
+    ///
+    /// The written-byte queue cannot say this by itself: a stream reports having nothing to give
+    /// right now, never that its writer has been dropped, so a task parked in the idle wait stayed
+    /// parked after the application dropped its [TcpStream]. Nothing was coming to wake it, which
+    /// meant the peer was never sent the finish that ends a session and the queues the connection
+    /// owns were never freed.
+    Hangup,
 }
 
-/// Park a connection until a segment arrives or the application writes, whichever is first.
+/// Park a connection until a segment arrives, the application writes, or the application hangs up.
 ///
-/// Polling both queues with one context lets a quiet connection sleep, because a write to either
+/// Polling all three with one context lets a quiet connection sleep, because a write to any of them
 /// wakes the task parked here. Hand written rather than built from a `select` macro so it does not
 /// depend on the parts of `futures` not enabled for the kernel.
 async fn wait_for_activity(
     segments: &mut StreamReader<Segment>,
     bytes: &mut StreamReader<u8>,
+    hangup: &mut StreamReader<()>,
 ) -> Activity {
-    Waiter { segments, bytes }.await
+    Waiter {
+        segments,
+        bytes,
+        hangup,
+    }
+    .await
 }
 
 /// The future behind [wait_for_activity].
@@ -944,6 +1020,8 @@ struct Waiter<'a> {
     segments: &'a mut StreamReader<Segment>,
     /// The application's written byte queue.
     bytes: &'a mut StreamReader<u8>,
+    /// The queue a dropped [TcpStream] puts one element in.
+    hangup: &'a mut StreamReader<()>,
 }
 
 impl core::future::Future for Waiter<'_> {
@@ -955,6 +1033,9 @@ impl core::future::Future for Waiter<'_> {
         }
         if let Poll::Ready(Some(byte)) = Pin::new(&mut this.bytes).poll_next(cx) {
             return Poll::Ready(Activity::Byte(byte));
+        }
+        if Pin::new(&mut this.hangup).poll_next(cx).is_ready() {
+            return Poll::Ready(Activity::Hangup);
         }
         Poll::Pending
     }
@@ -985,6 +1066,7 @@ fn tcp_waiter_keeps_byte_test() -> Result<(), ()> {
 
     let (mut segments, segment_in) = new_stream::<Segment>(4, 2);
     let (mut bytes, byte_in) = new_stream::<u8>(4, 2);
+    let (mut hangup, hangup_in) = new_stream::<()>(1, 2);
     let waker = core::task::Waker::noop();
     let mut cx = Context::from_waker(waker);
 
@@ -995,6 +1077,7 @@ fn tcp_waiter_keeps_byte_test() -> Result<(), ()> {
             Pin::new(&mut Waiter {
                 segments: &mut segments,
                 bytes: &mut bytes,
+                hangup: &mut hangup,
             })
             .poll(&mut cx)
         };
@@ -1045,6 +1128,13 @@ fn tcp_waiter_keeps_byte_test() -> Result<(), ()> {
             }
         }
         _ => return Err(()),
+    }
+
+    // A dropped stream has to wake a task that is parked with nothing else coming, which is the
+    // whole reason the hang-up queue exists.
+    hangup_in.try_write(()).map_err(|_| ())?;
+    if !matches!(poll!(), Poll::Ready(Activity::Hangup)) {
+        return Err(());
     }
     Ok(())
 }

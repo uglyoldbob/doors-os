@@ -66,8 +66,7 @@ impl Task {
     pub fn write_registers(&mut self, regs: &X86_64CoreRegs) -> Result<(), ()> {
         if let Some(stack) = &mut self.stack {
             if let Some(con) = &mut self.context {
-                con.stack_write(stack, regs);
-                Ok(())
+                con.stack_write(stack, regs)
             } else {
                 Err(())
             }
@@ -81,8 +80,7 @@ impl Task {
     pub fn write_registers(&mut self, regs: &X86CoreRegs) -> Result<(), ()> {
         if let Some(stack) = &mut self.stack {
             if let Some(con) = &mut self.context {
-                con.stack_write(stack, regs);
-                Ok(())
+                con.stack_write(stack, regs)
             } else {
                 Err(())
             }
@@ -97,15 +95,19 @@ impl Task {
     }
 
     /// Look up any required registers on the stack
+    ///
+    /// Returns [None] for a task whose saved stack pointer does not describe a frame that is wholly
+    /// inside its own stack, which is what a debugger gets told when it asks for registers the
+    /// kernel cannot honestly supply.
     pub fn examine_stack(&self) -> Option<(&Context, StackContext)> {
         if let Some(stack) = &self.stack {
-            self.context.as_ref().map(|con| con.stack_read(stack))
+            self.context.as_ref().and_then(|con| con.stack_read(stack))
         } else {
             None
         }
     }
 
-    /// Construct a new task from the currently running function
+    /// Construct the task from the currently running function
     fn running() -> Self {
         Self {
             context: None,
