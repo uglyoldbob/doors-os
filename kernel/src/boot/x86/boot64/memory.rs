@@ -1274,9 +1274,20 @@ impl<'a> PagingTableManager<'a> {
     }
 
     /// Unmap a mapped page and deallocate the physical page that is mapped to it.
-    pub fn unmap_delete_page(&mut self, address: usize) -> Result<(), ()> {
-        loop {}
-        Ok(())
+    ///
+    /// Not implemented, and reported as a failure so callers find out instead of the machine
+    /// stopping. The function used to begin with `loop {}`, with its own `Ok(())` after it
+    /// unreachable, so anything that ever asked for a page to be released would hang the cpu in an
+    /// empty loop and look like any other silent wedge.
+    ///
+    /// Doing this properly needs a walk from `address` back to the frame that [Self::map_new_page]
+    /// leaked into it - the entry can then be cleared, the tlb flushed, and the frame handed back to
+    /// the physical manager. No such translation exists in this file, and the clearing half is only
+    /// reachable as part of the mapping walk rather than on its own. Until that is written, memory
+    /// given out by [Self::map_new_page] cannot be reclaimed, and
+    /// `VirtualMemoryMapperTrait::unallocate_physical_pages` must be treated as unsupported.
+    pub fn unmap_delete_page(&mut self, _address: usize) -> Result<(), ()> {
+        Err(())
     }
 
     /// Map a virtual memory address to a page which will be grabbed from the physical memory manager.
