@@ -30,6 +30,14 @@ impl super::SystemTrait for Stm32System {
         unsafe { core::arch::asm!("cpsid i", options(nomem, preserves_flags)) };
     }
 
+    fn interrupts_enabled(&self) -> bool {
+        // PRIMASK bit 0 masks everything below NMI, so interrupts are enabled when it is clear.
+        let p: u32;
+        // SAFETY: reading PRIMASK touches no memory and no flags.
+        unsafe { core::arch::asm!("mrs {}, primask", out(reg) p, options(nomem, preserves_flags)) };
+        p & 1 == 0
+    }
+
     fn register_irq_handler<F: FnMut() + Send + Sync + crate::Interrupt + 'static>(
         &self,
         irq: u8,

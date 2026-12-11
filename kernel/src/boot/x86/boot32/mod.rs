@@ -468,6 +468,16 @@ impl crate::kernel::SystemTrait for LockedArc<X86System<'_>> {
         unsafe { x86::irq::disable() };
     }
 
+    fn interrupts_enabled(&self) -> bool {
+        // Read the raw flags for the same reason `finish_irq` does: the crate accessors model only
+        // the bits they know about.
+        let f: u32;
+        // SAFETY: pushfd/popfd move only the flags register through a general purpose register, and
+        // the value read here is discarded.
+        unsafe { core::arch::asm!("pushfd", "pop {f}", f = out(reg) f) };
+        f & 0x200 != 0
+    }
+
     fn enable_irq(&self, irq: u8) {
         self.disable_interrupts_for(|| {
             let p = crate::kernel::INTERRUPT_CONTROLLER.read();

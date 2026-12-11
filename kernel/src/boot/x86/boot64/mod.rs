@@ -619,6 +619,16 @@ impl crate::kernel::SystemTrait for LockedArc<X86System<'_>> {
         x86_64::instructions::interrupts::disable();
     }
 
+    fn interrupts_enabled(&self) -> bool {
+        // Read the flag directly rather than through the `x86_64` crate so this matches what
+        // `finish_irq` already does and cannot be affected by how that crate models the register.
+        let f: u64;
+        // SAFETY: pushfq/popfq move only the flags register through a general purpose register, and
+        // the value read here is discarded.
+        unsafe { core::arch::asm!("pushfq", "pop {f}", f = out(reg) f) };
+        f & 0x200 != 0
+    }
+
     fn get_software_interrupt<F: FnMut() + Send + Sync + crate::Interrupt + 'static>(
         &self,
         h: F,

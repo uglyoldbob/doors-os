@@ -355,6 +355,9 @@ fn serial_interrupts() {
             },
         );
         crate::common::VGA.sync_replace(Some(t));
+        // Everything the kernel prints now arrives on the serial line, so the panic handler can stop
+        // driving the uart itself. See [`crate::SERIAL_IS_DISPLAY`].
+        crate::SERIAL_IS_DISPLAY.store(true, core::sync::atomic::Ordering::Relaxed);
     }
     if true {
         if let Some(s) = crate::kernel::SERIAL.take_device(1) {

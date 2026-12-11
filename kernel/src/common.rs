@@ -773,8 +773,15 @@ impl<T> IrqGuardedSimple<T> {
 
     /// Use the inner value from a non-interrupt context
     pub fn access(&self) -> IrqGuardedSimpleUse<'_, T, NotSafeForInterrupts> {
+        // Only mask when interrupts are actually open, and remember that this guard was the one
+        // that closed them. A guard that enabled on exit no matter what it found on entry would
+        // reopen interrupts inside an outer critical section that had deliberately closed them.
+        let mut restore_interrupts = false;
         if self.value.disable_all_interrupts {
-            crate::SYSTEM.read().disable_interrupts();
+            restore_interrupts = crate::SYSTEM.read().interrupts_enabled();
+            if restore_interrupts {
+                crate::SYSTEM.read().disable_interrupts();
+            }
         }
         if self.value.disable_irq {
             for i in self.value.irqnums.iter() {
@@ -787,7 +794,7 @@ impl<T> IrqGuardedSimple<T> {
         IrqGuardedSimpleUse {
             r: &self.value,
             val: &self.inner,
-            enable_interrupts: true,
+            enable_interrupts: restore_interrupts,
             enable_irq: self.value.disable_irq,
             _phantom: PhantomData,
         }
@@ -994,8 +1001,12 @@ impl<T> IrqGuarded<T> {
         // still be held while the masking takes its own, and a recursive read deadlocks whenever a
         // writer is queued in between. It is not held over the await either, which would keep it
         // locked while this task is not even running.
+        let mut restore_interrupts = false;
         if self.value.disable_all_interrupts {
-            crate::SYSTEM.read().disable_interrupts();
+            restore_interrupts = crate::SYSTEM.read().interrupts_enabled();
+            if restore_interrupts {
+                crate::SYSTEM.read().disable_interrupts();
+            }
         }
         if self.value.disable_irq {
             for i in self.irqs() {
@@ -1008,7 +1019,7 @@ impl<T> IrqGuarded<T> {
         IrqGuardedUse {
             r: &self.value,
             val: Some(self.inner.lock().await),
-            enable_interrupts: true,
+            enable_interrupts: restore_interrupts,
             enable_irq: self.value.disable_irq,
             _phantom: PhantomData,
         }
@@ -1016,8 +1027,13 @@ impl<T> IrqGuarded<T> {
 
     /// Use the inner value from a synchronous non-interrupt context
     pub fn sync_access(&self) -> IrqGuardedUse<'_, T, NotSafeForInterrupts> {
+        // Save and restore rather than enable: see [IrqGuardedSimple::access].
+        let mut restore_interrupts = false;
         if self.value.disable_all_interrupts {
-            crate::SYSTEM.read().disable_interrupts();
+            restore_interrupts = crate::SYSTEM.read().interrupts_enabled();
+            if restore_interrupts {
+                crate::SYSTEM.read().disable_interrupts();
+            }
         }
         // The matching unmask in the drop of the guard only happens when `disable_irq` is set, so
         // masking must be gated on the same flag.
@@ -1032,7 +1048,7 @@ impl<T> IrqGuarded<T> {
         IrqGuardedUse {
             r: &self.value,
             val: Some(self.inner.sync_lock()),
-            enable_interrupts: true,
+            enable_interrupts: restore_interrupts,
             enable_irq: self.value.disable_irq,
             _phantom: PhantomData,
         }

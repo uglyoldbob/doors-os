@@ -66,6 +66,69 @@ cfg_if::cfg_if! {
     }
 }
 
+/// Set once the boot code has replaced the vga text display with the first serial port.
+///
+/// Kernel output has exactly one destination: the swappable handle behind [`crate::VGA`], which
+/// [`crate::boot`] turns into a `VideoOverSerial` part way through bringing the machine up. Until
+/// that happens every message - a panic included - only reaches the attached screen, so a boot that
+/// dies early leaves a completely empty serial log and looks silent rather than broken. The panic
+/// handler consults this to decide whether it has to drive the uart itself.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+pub static SERIAL_IS_DISPLAY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Send one byte to the first 16550, waiting for the transmitter to be ready.
+///
+/// Deliberately written against the raw port instead of the driver: this runs on a machine that is
+/// dying, possibly because the heap or a lock is gone, so it may not allocate, lock, or trust any
+/// driver state. The wait is bounded because nothing is going to fix a uart that never becomes
+/// ready, and hanging here would lose the message as surely as not sending it.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+fn panic_serial_byte(b: u8) {
+    // SAFETY: the two ports are the data and status registers of com1. `in`/`out` touch no memory
+    // and no flags, and the loop is bounded below so it cannot spin for ever on absent hardware.
+    unsafe {
+        for _ in 0..100_000u32 {
+            let lsr: u8;
+            core::arch::asm!("in al, dx", in("dx") 0x3fdu16, out("al") lsr, options(nomem, preserves_flags));
+            if lsr & 0x20 != 0 {
+                break;
+            }
+        }
+        core::arch::asm!("out dx, al", in("dx") 0x3f8u16, in("al") b, options(nomem, preserves_flags));
+    }
+}
+
+/// Send a string to com1, bypassing every driver.
+///
+/// Bytes go out as they are, because the kernel's own convention is to write `\r\n` and the log has
+/// to end on a real newline for `wc`/`tail` to treat the message as a line.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+fn panic_serial(d: &str) {
+    for b in d.bytes() {
+        panic_serial_byte(b);
+    }
+}
+
+/// Send an unsigned integer to com1 as decimal digits, without allocating.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+fn panic_serial_number(v: usize) {
+    let mut digits = [0u8; 20];
+    let mut i = digits.len();
+    let mut v = v;
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    for d in &digits[i..] {
+        panic_serial_byte(*d);
+    }
+}
+
 /// Enhanced panic handler with DWARF-based unwinding support
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
@@ -73,6 +136,24 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     unsafe {
         core::arch::asm!("cli");
+    }
+
+    // Say it on the serial line first if the serial port has not been made the console yet, because
+    // otherwise nothing sent to `VGA` can ever reach the log. Once it has, `VGA` is that port and
+    // writing here as well would put the message in the log twice.
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    if !SERIAL_IS_DISPLAY.load(core::sync::atomic::Ordering::Relaxed) {
+        panic_serial("KERNEL PANIC ");
+        if let Some(location) = info.location() {
+            panic_serial(location.file());
+            panic_serial(":");
+            panic_serial_number(location.line() as usize);
+        }
+        panic_serial(" Message: ");
+        if let Some(msg) = info.message().as_str() {
+            panic_serial(msg);
+        }
+        panic_serial("\r\n");
     }
 
     // Print panic location and message

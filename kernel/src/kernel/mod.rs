@@ -322,11 +322,24 @@ pub trait SystemTrait {
     fn enable_interrupts(&self);
     /// Disable interrupts
     fn disable_interrupts(&self);
+    /// Report whether maskable interrupts are currently enabled.
+    ///
+    /// Critical sections have to ask this rather than assume they were the ones that masked: a
+    /// section that simply enabled on exit would open interrupts in the middle of an outer section
+    /// that had deliberately closed them.
+    fn interrupts_enabled(&self) -> bool;
     /// Disable interrupts for the given closure
+    ///
+    /// The previous state is restored, not cleared: this is called from inside already masked code
+    /// (device guards mask a line through here), and unconditionally enabling handed a pending
+    /// interrupt a window inside sections that exist to keep interrupts off.
     fn disable_interrupts_for<T>(&self, mut f: impl FnMut() -> T) -> T {
+        let restore = self.interrupts_enabled();
         self.disable_interrupts();
         let r = f();
-        self.enable_interrupts();
+        if restore {
+            self.enable_interrupts();
+        }
         r
     }
     /// Register an irq handler
@@ -416,6 +429,11 @@ impl NullSystem {
 impl SystemTrait for NullSystem {
     fn enable_interrupts(&self) {}
     fn disable_interrupts(&self) {}
+    fn interrupts_enabled(&self) -> bool {
+        // Nothing this system does has an effect on the cpu, so reporting interrupts as off keeps
+        // callers from thinking they masked something.
+        false
+    }
     fn register_irq_handler<F: FnMut() + Send + Sync + crate::Interrupt + 'static>(
         &self,
         _irq: u8,

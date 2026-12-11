@@ -158,6 +158,15 @@ toolchains (`kernel/rust-toolchain.toml` → nightly, `user/rust-toolchain.toml`
 
 ## Gotchas worth knowing before you debug a build
 
+- **Interrupt state is saved and restored, never assumed.** `IrqGuarded*::access()`/`sync_access()`
+  and `SystemTrait::disable_interrupts_for()` read whether interrupts are open (via
+  `SystemTrait::interrupts_enabled()`) and only re-enable them if *they* closed them. They used to
+  call `enable_interrupts()` unconditionally on exit, which opened interrupts inside an outer
+  critical section - and inside an interrupt handler, whose frame arrives with IF clear. Every
+  `print!` went through the serial guard, so every print could reopen interrupts at an arbitrary
+  point; a pending tick landing there spins forever on a controller lock held by what it
+  interrupted, which is the silent early-boot wedge this used to be (measured at roughly 1 boot in 5
+  for the 32-bit kernel under concurrent QEMU runs; never at idle, which is why it hid for so long).
 - **`builder` forces a clean rebuild.** It deletes `ready_kernel`/`ready_user`; those are
   custom-command outputs whose recipe runs `cargo clean` in `./kernel` and `./user`. So the
   first `make` after any `builder` run is a full rebuild, by design.
@@ -166,8 +175,11 @@ toolchains (`kernel/rust-toolchain.toml` → nightly, `user/rust-toolchain.toml`
   `--cfg kernel_machine`, which is what gates the serial driver (`kernel/src/modules/serial/mod.rs`).
   If a stale artifact survives, the next build boots into
   `Panic at src/boot/x86/boot64/../../variable.rs:306 ... assertion failed: !self.head.is_none()`
-  just after "Adding ACPI tables to system", and because kernel panics reach the VGA but never the
-  serial port the run looks merely silent (`serial.log` is 0 bytes). `cargo clean -p kernel
+  just after "Adding ACPI tables to system", and the run can look merely silent (`serial.log` is
+  0 bytes) because nothing has reached the uart yet at that point: kernel output has a single
+  destination, the `VGA` handle, which only becomes the serial port part way through boot
+  (`serial_interrupts()`); the panic handler now writes straight to com1 for exactly this window.
+  `cargo clean -p kernel
   --release --target <triple>` and `cargo clean --release --target <triple>` have both been seen to
   leave this in place while a plain `cargo clean` fixes it — the same thing the `make` rules do, see
   the note above, which is why the hand-rolled build loop needs it explicitly.
