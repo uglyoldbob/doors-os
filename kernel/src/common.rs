@@ -840,15 +840,20 @@ impl<'a, T, U> Drop for IrqGuardedSimpleUse<'a, T, U> {
         for i in self.r.irqnums.iter() {
             (self.r.unlock)(i);
         }
-        if self.enable_interrupts {
-            if self.enable_irq {
-                for i in self.r.irqnums.iter() {
-                    irq_unmask(i);
-                }
+        // The two axes are independent and must stay that way. Releasing the irq line belongs to
+        // `enable_irq`, which records whether this guard took the mask depth; restoring the
+        // interrupt flag belongs to `enable_interrupts`, which records whether this guard closed
+        // them. Nesting the unmask inside the flag test leaks one depth count for every guard taken
+        // while interrupts were already off - which is every guard taken inside an interrupt handler -
+        // and the line then stays masked for good. That is how the hpet comparator line ended up
+        // masked with a depth of 8 and every async timer sleep stopped waking.
+        if self.enable_irq {
+            for i in self.r.irqnums.iter() {
+                irq_unmask(i);
             }
-            if self.r.disable_all_interrupts {
-                crate::SYSTEM.read().enable_interrupts();
-            }
+        }
+        if self.enable_interrupts && self.r.disable_all_interrupts {
+            crate::SYSTEM.read().enable_interrupts();
         }
     }
 }
@@ -1117,15 +1122,16 @@ impl<'a, T, U> Drop for IrqGuardedUse<'a, T, U> {
         for i in self.r.irqnums.iter() {
             (self.r.unlock)(i);
         }
-        if self.enable_interrupts {
-            if self.enable_irq {
-                for i in self.r.irqnums.iter() {
-                    irq_unmask(i);
-                }
+        // See the note on the other drop: the line release is its own axis and must not be gated on
+        // the interrupt flag, or every guard taken with interrupts already off leaks a mask depth
+        // and masks the line for good.
+        if self.enable_irq {
+            for i in self.r.irqnums.iter() {
+                irq_unmask(i);
             }
-            if self.r.disable_all_interrupts {
-                crate::SYSTEM.read().enable_interrupts();
-            }
+        }
+        if self.enable_interrupts && self.r.disable_all_interrupts {
+            crate::SYSTEM.read().enable_interrupts();
         }
     }
 }
