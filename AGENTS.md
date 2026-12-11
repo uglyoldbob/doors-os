@@ -173,16 +173,20 @@ toolchains (`kernel/rust-toolchain.toml` → nightly, `user/rust-toolchain.toml`
 - **After switching `--name` to another machine, clean *all* of `./kernel/target`.** Switching
   rewrites `kernel/config.toml`, and `kernel/build.rs` feeds its `machine_name` to
   `--cfg kernel_machine`, which is what gates the serial driver (`kernel/src/modules/serial/mod.rs`).
-  If a stale artifact survives, the next build boots into
-  `Panic at src/boot/x86/boot64/../../variable.rs:306 ... assertion failed: !self.head.is_none()`
-  just after "Adding ACPI tables to system", and the run can look merely silent (`serial.log` is
-  0 bytes) because nothing has reached the uart yet at that point: kernel output has a single
-  destination, the `VGA` handle, which only becomes the serial port part way through boot
-  (`serial_interrupts()`); the panic handler now writes straight to com1 for exactly this window.
-  `cargo clean -p kernel
-  --release --target <triple>` and `cargo clean --release --target <triple>` have both been seen to
-  leave this in place while a plain `cargo clean` fixes it — the same thing the `make` rules do, see
-  the note above, which is why the hand-rolled build loop needs it explicitly.
+  If a stale artifact survives, the serial driver is compiled out of the new build and the run
+  produces a 0-byte `serial.log`: kernel output has exactly one destination, the `VGA` handle, which
+  only becomes the serial port part way through boot (`serial_interrupts()`), so anything that goes
+  wrong before then is invisible to headless testing. A plain `cargo clean` is what the `make` rules
+  do (see the note above), so the hand-rolled build loop has to do it explicitly.
+- **`variable.rs:306 ... assertion failed: !self.head.is_none()` is a kernel bug, not a build-cache
+  artifact.** That assert is `Locked<HeapManager>::run_alloc` - which is the `GlobalAlloc` - running
+  with `head` still `None`, meaning an allocation happened before `HEAP_MANAGER.init_memory(10)` in
+  `start_common1`. It is deterministic per build but does not track the source: one full `cargo clean`
+  build of a tree passed a 430 s network run, and the next full `cargo clean` build of the *same*
+  tree panicked on every boot. A pass after cleaning is luck, not a cure. The panic now announces
+  itself on the serial line as `KERNEL PANIC <file>:<line> Message: ...`, because the panic handler
+  writes straight to com1 rather than through the transmit queue (which needs an interrupt to drain,
+  and a panic never returns to let one fire), so grep the log for that before blaming the harness.
 - **`builder` with a VirtualBox target has side effects outside the repo.** Its
   `build_config` immediately shells out to `VBoxManage`: it `unregistervm doors-os-64
   --delete`s and recreates the `doors-os-64` VM and reconfigures uarts/NICs/storage on

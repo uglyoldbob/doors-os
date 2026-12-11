@@ -235,17 +235,40 @@ impl<'a, T: Default> HeapManager<'a, T> {
     }
 
     /// Add some memory to the heap from the provided allocator. len is the number of T elements to add.
+    ///
+    /// Returns false when the memory cannot be obtained or mapped. Nothing here may panic: this runs
+    /// inside the global allocator with its lock held, so a panic becomes a panic inside the panic
+    /// handler's own allocation, and the machine loses the reason it failed. The caller turns a
+    /// false into a null return, which is how the allocation API reports out of memory.
     #[inline(never)]
-    fn add_memory_from_allocator(&mut self, suggestion: usize) {
-        let new_size = self.num_blocks.max(suggestion) * core::mem::size_of::<T>();
-        let layout = Layout::from_size_align(new_size, core::mem::align_of::<T>()).unwrap();
-        let a = self.mem.allocate(layout).unwrap();
+    fn add_memory_from_allocator(&mut self, suggestion: usize) -> bool {
+        // Checked because a request large enough to overflow would otherwise wrap to a small size and
+        // be handed out as if it satisfied the caller, which is silently wrong on a 32-bit machine.
+        let Some(new_size) = self
+            .num_blocks
+            .max(suggestion)
+            .checked_mul(core::mem::size_of::<T>())
+        else {
+            return false;
+        };
+        let Ok(layout) = Layout::from_size_align(new_size, core::mem::align_of::<T>()) else {
+            return false;
+        };
+        let Ok(a) = self.mem.allocate(layout) else {
+            return false;
+        };
         let new_addr = crate::slice_address(unsafe { a.as_ref() });
         if let Some(mapper) = self.mapper {
-            mapper.allocate_physical_pages(new_addr, new_size).unwrap();
+            if mapper.allocate_physical_pages(new_addr, new_size).is_err() {
+                // The bump allocator advanced but the pages are unusable. The node is not linked in,
+                // so this leaks the chunk rather than handing back memory that is not mapped.
+                return false;
+            }
         }
         let a = new_addr as *mut HeapNode;
-        let mut h = NonNull::from_ref(unsafe { a.as_ref() }.unwrap());
+        let Some(mut h) = NonNull::new(a) else {
+            return false;
+        };
         let h2 = unsafe { h.as_mut() };
         h2.size = new_size;
         h2.next = None;
@@ -260,6 +283,7 @@ impl<'a, T: Default> HeapManager<'a, T> {
         } else {
             self.head = Some(h);
         }
+        true
     }
 
     /// A function to provide some troubleshooting for memory management functions
@@ -303,7 +327,25 @@ impl<'a, T: Default> HeapManager<'a, T> {
 
     /// Perform an actual allocation
     fn run_alloc(&mut self, layout: core::alloc::Layout) -> *mut u8 {
-        assert!(!self.head.is_none());
+        // An allocation can arrive before [Self::init_memory] while the machine is still coming up.
+        // That is a recoverable state rather than a broken one: growing from the backing allocator is
+        // exactly what the out-of-space path below does, what [Self::add_memory_from_allocator] does
+        // when the list is still empty, and what [Self::run_dealloc] already assumes when it adopts a
+        // freed node as the whole heap. Asserting here instead turned that ordering into a dead boot
+        // that said nothing at all, because the panic lands before the console is the serial port.
+        if self.head.is_none() {
+            if doors_macros::config_check_equals!(mm_debug, "true")
+                && crate::DEBUG_PRINT.load(core::sync::atomic::Ordering::SeqCst)
+            {
+                crate::VGA.print_str("ALLOC BEFORE INIT, GROWING\r\n");
+            }
+            if !self.add_memory_from_allocator(self.num_blocks) {
+                // Nothing could be grown: report failure the way an allocator is allowed to, so the
+                // caller gets the ordinary out-of-memory path instead of an assert in the middle of
+                // the global allocator.
+                return core::ptr::null_mut();
+            }
+        }
 
         let mut times = 0;
         loop {
@@ -431,16 +473,29 @@ impl<'a, T: Default> HeapManager<'a, T> {
             }
             if times == 1 {
                 let blocks = layout.size() / core::mem::size_of::<T>() + 1;
-                self.add_memory_from_allocator(blocks);
+                if !self.add_memory_from_allocator(blocks) {
+                    return core::ptr::null_mut();
+                }
             }
             if times == 2 {
+                // Memory was obtained and still nothing fits, which means the request cannot be
+                // satisfied by growing at all - an alignment wider than any chunk will look like this.
+                // Failing the allocation is the only correct answer: the code here used to
+                // `loop {}` ahead of its own null return, so a real exhaustion hung the machine
+                // forever with the reason stuck behind a print, indistinguishable from any other
+                // silent wedge.
                 crate::VGA.print_str("OUT OF MEMORY? 3\r\n");
                 crate::VGA.print_fixed_str(doors_macros2::fixed_string_format!(
                     "layout: {:?}\r\n",
                     layout
                 ));
-                self.print();
-                loop {}
+                if doors_macros::config_check_equals!(mm_debug, "true")
+                    && crate::DEBUG_PRINT.load(core::sync::atomic::Ordering::SeqCst)
+                {
+                    // Walking the whole free list from inside a failing allocation is only done when
+                    // asked for: it reaches the console, which is a second lock under the allocator's.
+                    self.print();
+                }
                 return core::ptr::null_mut();
             }
         }

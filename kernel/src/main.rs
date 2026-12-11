@@ -138,11 +138,11 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         core::arch::asm!("cli");
     }
 
-    // Say it on the serial line first if the serial port has not been made the console yet, because
-    // otherwise nothing sent to `VGA` can ever reach the log. Once it has, `VGA` is that port and
-    // writing here as well would put the message in the log twice.
+    // Always drive the uart directly. The normal path hands bytes to the transmit queue and lets the
+    // serial interrupt drain it, but this runs with interrupts masked and never returns, so anything
+    // queued here would stay queued for ever.
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    if !SERIAL_IS_DISPLAY.load(core::sync::atomic::Ordering::Relaxed) {
+    {
         panic_serial("KERNEL PANIC ");
         if let Some(location) = info.location() {
             panic_serial(location.file());
@@ -156,20 +156,30 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         panic_serial("\r\n");
     }
 
-    // Print panic location and message
-    if let Some(location) = info.location() {
-        crate::VGA.print_fixed_str(doors_macros2::fixed_string_format!(
-            "Panic at {}:{}\r\n",
-            location.file(),
-            location.line()
-        ));
-    }
+    // Show the same thing on the screen while `VGA` still is the screen. Once the boot has turned it
+    // into the serial port there is nothing else to write to, and printing through it would only
+    // queue the text up again.
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    let vga_is_screen = !SERIAL_IS_DISPLAY.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    let vga_is_screen = true;
 
-    // Print the panic message
-    if let Some(msg) = info.message().as_str() {
-        crate::VGA.print_str("Message: ");
-        crate::VGA.print_str(msg);
-        crate::VGA.print_str("\r\n");
+    // Print panic location and message
+    if vga_is_screen {
+        if let Some(location) = info.location() {
+            crate::VGA.print_fixed_str(doors_macros2::fixed_string_format!(
+                "Panic at {}:{}\r\n",
+                location.file(),
+                location.line()
+            ));
+        }
+
+        // Print the panic message
+        if let Some(msg) = info.message().as_str() {
+            crate::VGA.print_str("Message: ");
+            crate::VGA.print_str(msg);
+            crate::VGA.print_str("\r\n");
+        }
     }
 
     // Halt the system
