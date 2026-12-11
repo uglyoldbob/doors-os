@@ -378,7 +378,7 @@ impl gdbstub::stub::run_blocking::BlockingEventLoop for GdbstubBlockingEventLoop
 
     fn wait_for_stop_reason(
         _target: &mut Self::Target,
-        _conn: &mut Self::Connection,
+        conn: &mut Self::Connection,
     ) -> Result<
         gdbstub::stub::run_blocking::Event<Self::StopReason>,
         gdbstub::stub::run_blocking::WaitForStopReasonError<
@@ -386,7 +386,20 @@ impl gdbstub::stub::run_blocking::BlockingEventLoop for GdbstubBlockingEventLoop
             <Self::Connection as gdbstub::conn::Connection>::Error,
         >,
     > {
-        loop {}
+        // This used to be a bare `loop {}`, which meant the stub could never observe a stop reason
+        // or any incoming gdb byte: attaching on a 32-bit machine configured with `gdbstub = true`
+        // hung the kernel before the first packet was exchanged. Poll the connection the same way
+        // the 64-bit event loop does, with a short spin so the serial port is not hammered on every
+        // iteration.
+        loop {
+            if let Some(b) = conn.try_read() {
+                return Ok(gdbstub::stub::run_blocking::Event::IncomingData(b));
+            }
+            for _ in 0..1000 {
+                // SAFETY: `nop` has no architectural effect.
+                unsafe { core::arch::asm!("nop") };
+            }
+        }
     }
 
     fn on_interrupt(

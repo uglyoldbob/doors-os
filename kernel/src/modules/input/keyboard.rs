@@ -56,13 +56,19 @@ impl Ps2 {
         let check = s.read_response();
         if check != 0x55 {
             crate::VGA.print_str("Keyboard controller failed\r\n");
-            loop {}
+            // No keyboard: report the absence of the device rather than hanging. `main_boot` already
+            // handles `None` by leaving the keyboard unregistered, so the machine boots without it;
+            // the hang here preempted that, and did so before the console had been switched to the
+            // serial port, so it looked like a silent early-boot wedge.
+            return None;
         }
         s.send_command(0xab);
         let test_ps2 = s.read_response();
         if test_ps2 != 0 {
             crate::VGA.print_str("Keyboard failed\r\n");
-            loop {}
+            // Same reasoning as the controller test above: an absent or faulty keyboard is reported
+            // by returning `None`, which costs the machine its keyboard and nothing else.
+            return None;
         }
         s.send_command(0xae);
 

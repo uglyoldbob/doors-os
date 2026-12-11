@@ -777,10 +777,11 @@ impl crate::kernel::SystemTrait for LockedArc<X86System<'_>> {
                         ));
                         pt.map_new_page(user_address)
                             .inspect(|_| crate::VGA.print_str("OK\r\n"))
-                            .inspect_err(|_| {
-                                crate::VGA.print_str("ERR\r\n");
-                                loop {}
-                            })?;
+                            // The `?` is what reports this failure to the caller, which is precisely
+                            // what the `loop {}` that used to sit here prevented: a user process
+                            // whose pages could not be mapped hung the whole machine ahead of its own
+                            // error handling.
+                            .inspect_err(|_| crate::VGA.print_str("ERR\r\n"))?;
                         crate::VGA.print_str("Mapped a user page\r\n");
                     }
                     crate::VGA.print_str("About to copy data for user process\r\n");

@@ -408,8 +408,21 @@ use crate::modules::clock::{ClockProviderTrait, PllProviderTrait, PllTrait};
 use crate::modules::gpio::GpioTrait;
 
 /// The nmi handler
+///
+/// Stays terminal, but idles instead of spinning the cpu on an empty loop. Returning is not the
+/// improvement it looks like: on this part the non-maskable source is typically the independent
+/// watchdog, which cannot be cleared from the handler, so an immediate return re-enters the same
+/// nmi at once and livelocks the core with no forward progress at all.
+///
+/// Nothing is printed here on purpose. A non-maskable event can arrive while the interrupted code
+/// holds a lock, which is why the panic handler writes to the uart directly rather than going
+/// through the console; reaching for the same locks here could wedge the machine before it even
+/// parked. A debugger can still tell this was reached by halting in this function.
 pub extern "C" fn nmi_handler() {
-    loop {}
+    loop {
+        // SAFETY: `wfi` parks the core until an interrupt event; it touches no memory and no flags.
+        unsafe { core::arch::asm!("wfi", options(nomem, preserves_flags)) };
+    }
 }
 
 /// The default interrupt handler. All entries of the vector table point at the shared
