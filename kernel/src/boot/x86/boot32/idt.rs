@@ -37,6 +37,26 @@ impl InterruptDescriptorTable {
         self.entries[index as usize][1] = fhigh | flags;
     }
 
+    /// Point an entry straight at an address rather than at an interrupt handler.
+    ///
+    /// This is for the gdbstub's trap entries, which cannot be ordinary interrupt handlers: they save
+    /// the register set the processor left behind before anything decides what the exception means,
+    /// so they are written in assembly from their first instruction and are reached by address.
+    ///
+    /// # Safety
+    ///
+    /// The address must hold a handler that leaves the stack exactly as the exception entry found it,
+    /// apart from the frame that `iretd` pops.
+    pub unsafe fn set_handler_addr(&mut self, index: u8, f: *const ()) {
+        let faddr = f as u32;
+        let flow = faddr & 0xFFFF;
+        let fhigh = faddr & 0xFFFF0000;
+        let flags = 0b1_00_01110_000_00000;
+        let ss = 0x8 << 16;
+        self.entries[index as usize][0] = flow | ss;
+        self.entries[index as usize][1] = fhigh | flags;
+    }
+
     /// Load the interrupt descriptor table
     pub unsafe fn load_unsafe(&self) {
         let idtp = x86::dtables::DescriptorTablePointer {

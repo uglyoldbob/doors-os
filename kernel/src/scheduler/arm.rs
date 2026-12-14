@@ -51,6 +51,10 @@ pub struct Context {
     /// context that yields voluntarily while holding a spin lock doesn't corrupt the count of
     /// whichever context runs next.
     pub preempt: usize,
+    /// How many interrupt handlers this context is inside. Saved and restored with the context for
+    /// the same reason as the count above. Nothing on this machine stops a context for a debugger,
+    /// so it is only carried here to keep the shared save and restore code the same shape.
+    pub irq: usize,
 }
 
 /// The context for a thread that lives on the stack

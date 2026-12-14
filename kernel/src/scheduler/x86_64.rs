@@ -44,6 +44,10 @@ pub struct Context {
     pub r13: u64,
     /// The spin lock nesting count of this context
     pub preempt: usize,
+    /// How many interrupt handlers this context is inside. Saved and restored with the context for
+    /// the same reason as the count above, and read by the gdbstub to decide whether this context
+    /// can be stopped for a debugger (see [crate::gdbstub::trap]).
+    pub irq: usize,
 }
 
 /// The context for a thread that lives on the stack

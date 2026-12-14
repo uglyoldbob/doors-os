@@ -13,6 +13,14 @@ pub mod x86;
 #[doors_macros::config_check_equals_attr(gdbstub, "true")]
 mod runner;
 
+/// What the processor's trap handlers do while a debugger is attached
+///
+/// This is the other half of the stub: [runner] answers the debugger, and this answers the cpu. It is
+/// separate because the code on that side has to be reachable from the exception entries in
+/// [crate::boot], which cannot see anything the stub's own crate is not offering.
+#[doors_macros::config_check_equals_attr(gdbstub, "true")]
+pub mod trap;
+
 /// The entry points for running the gdbstub, if it is enabled in the kernel
 /// configuration
 #[doors_macros::config_check_equals_attr(gdbstub, "true")]

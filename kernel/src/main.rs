@@ -661,7 +661,12 @@ async fn tcp_listen_test() {
                 executor::AsyncTask::yield_now().await;
             }
             Err(e) => {
-                tcp_test_report("TCP LISTEN TEST", "FAIL", "binding a port", format_args!("{e}"));
+                tcp_test_report(
+                    "TCP LISTEN TEST",
+                    "FAIL",
+                    "binding a port",
+                    format_args!("{e}"),
+                );
                 return;
             }
         }
@@ -776,12 +781,7 @@ async fn tcp_connect_test() {
                 executor::AsyncTask::yield_now().await;
             }
             Err(e) => {
-                tcp_test_report(
-                    "TCP CONNECT TEST",
-                    "FAIL",
-                    "connect",
-                    format_args!("{e}"),
-                );
+                tcp_test_report("TCP CONNECT TEST", "FAIL", "connect", format_args!("{e}"));
                 return;
             }
         }
@@ -849,6 +849,36 @@ fn test_function() {
     }
 }
 
+/// A worker that keeps running, so that a debugger has something it is allowed to stop.
+///
+/// Almost everything this kernel does runs either on the async executor or inside an interrupt
+/// handler, and neither can be held for a debugger: the executor is the context carrying a tcp debug
+/// session (stopping it stops the session), and an interrupt handler has an acknowledgement at the
+/// interrupt controller still outstanding. See [gdbstub::trap] for what can be held and what happens
+/// instead.
+///
+/// This exists so that the holding path is reachable at all, which makes it testable. It is built only
+/// when the stub is, and it does nothing but take a slice now and then.
+#[doors_macros::config_check_equals_attr(gdbstub, "true")]
+fn debugger_worker_thread() {
+    crate::VGA.print_str("The debugger worker thread is running\r\n");
+    loop {
+        debugger_probe();
+        scheduler::yield_task();
+    }
+}
+
+/// The function a debugger is pointed at on [debugger_worker_thread].
+///
+/// Kept out of line and opaque to the optimiser so that there is always an instruction here for a
+/// breakpoint to sit on, and so the worker does not trap on the same address it is resuming from for
+/// as long as the compiler decides the call is unnecessary.
+#[doors_macros::config_check_equals_attr(gdbstub, "true")]
+#[inline(never)]
+fn debugger_probe() {
+    core::hint::black_box(1);
+}
+
 /// A task that prints asynchronously with a delay between each print, used to check that
 /// async timer wakes work
 async fn async_test_function() {
@@ -884,6 +914,15 @@ fn main() -> ! {
                 .as_ref()
                 .unwrap()
                 .spawn_thread(test_function);
+            #[doors_macros::config_check_equals_attr(gdbstub, "true")]
+            {
+                // The thread a debugger can be aimed at. See [debugger_worker_thread].
+                scheduler::SCHEDULER
+                    .read()
+                    .as_ref()
+                    .unwrap()
+                    .spawn_thread(debugger_worker_thread);
+            }
             #[doors_macros::config_check_equals_attr(gdbstub, "true")]
             {
                 // Over the network the stub is served by [gdbstub::run_tcp] on the async executor,

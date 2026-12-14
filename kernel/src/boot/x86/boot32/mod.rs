@@ -83,6 +83,116 @@ lazy_static! {
     static ref APIC: spin::Mutex<X86Apic> = spin::Mutex::new(X86Apic::get());
 }
 
+/// Entry for the debug exception when a gdbstub can be built.
+///
+/// A single step has to be able to stop the context it stepped, and the register set the debugger
+/// inspects afterwards has to be the one the processor actually held, so everything the cpu did not
+/// save is saved here.
+#[doors_macros::config_check_equals_attr(gdbstub, "true")]
+#[unsafe(naked)]
+extern "C" fn debug_exception() {
+    core::arch::naked_asm!(
+        "\
+        pushal;\
+        mov ebp, esp;\
+        and esp, -16;\
+        push ebp;\
+        call {handler};\
+        add esp, 4;\
+        mov esp, ebp;\
+        popal;\
+        iretd",
+        handler = sym debug_rust
+    )
+}
+
+/// The debug exception, with the whole register set in reach.
+///
+/// The frame is handed over mutable and the epilogue restores from it, so anything the debugger
+/// writes there is what the context resumes with.
+#[doors_macros::config_check_equals_attr(gdbstub, "true")]
+extern "C" fn debug_rust(frame: &mut crate::gdbstub::trap::TrapFrame) {
+    // SAFETY: this is the trap entry for the exception, and the frame is the one the epilogue above
+    // restores from, which is exactly the arrangement [crate::gdbstub::trap::debug] requires.
+    if unsafe { crate::gdbstub::trap::debug(frame) } {
+        return;
+    }
+    let handle = super::EXCEPTION_HANDLERS[1].sync_lock();
+    if let Some(h) = handle.as_ref() {
+        h.call();
+    } else {
+        loop {
+            unsafe { x86::halt() };
+        }
+    }
+}
+
+/// Entry for the breakpoint exception when a gdbstub can be built.
+///
+/// Almost every debugger stop arrives here, and it is the reason this cannot be an ordinary interrupt
+/// handler: a context the debugger wants held stays inside [breakpoint_rust] until the debugger lets
+/// it go, and leaves through the epilogue below with whatever registers the debugger put in the frame.
+///
+/// Before the stub existed this vector had no entry at all, so a breakpoint instruction took a general
+/// protection fault instead and the machine halted.
+#[doors_macros::config_check_equals_attr(gdbstub, "true")]
+#[unsafe(naked)]
+extern "C" fn breakpoint_exception() {
+    core::arch::naked_asm!(
+        "\
+        pushal;\
+        mov ebp, esp;\
+        and esp, -16;\
+        push ebp;\
+        call {handler};\
+        add esp, 4;\
+        mov esp, ebp;\
+        popal;\
+        iretd",
+        handler = sym breakpoint_rust
+    )
+}
+
+/// The breakpoint exception, with the whole register set in reach.
+#[doors_macros::config_check_equals_attr(gdbstub, "true")]
+extern "C" fn breakpoint_rust(frame: &mut crate::gdbstub::trap::TrapFrame) {
+    // SAFETY: the frame is the one the epilogue above restores, which is what lets the debugger both
+    // read the stopped context and change where it goes next.
+    if unsafe { crate::gdbstub::trap::breakpoint(frame) } {
+        return;
+    }
+    let handle = super::EXCEPTION_HANDLERS[3].sync_lock();
+    if let Some(h) = handle.as_ref() {
+        h.call();
+    } else {
+        loop {
+            unsafe { x86::halt() };
+        }
+    }
+}
+
+/// Point the two debugger trap entries at their handlers.
+///
+/// Only done when the stub is built, because with the stub off the entries used to be absent and
+/// nothing in the kernel was expected to take either exception.
+///
+/// # Safety
+///
+/// The table must not be loaded yet, or an exception could arrive at a half written entry.
+#[doors_macros::config_check_equals_attr(gdbstub, "true")]
+unsafe fn install_debug_entries(idt: &mut InterruptDescriptorTable) {
+    idt.set_handler_addr(1, debug_exception as *const ());
+    idt.set_handler_addr(3, breakpoint_exception as *const ());
+}
+
+/// The other half of [install_debug_entries], for a machine with no stub to point at.
+///
+/// # Safety
+///
+/// As for [install_debug_entries].
+#[doors_macros::config_check_equals_attr(gdbstub, "false")]
+unsafe fn install_debug_entries(_idt: &mut InterruptDescriptorTable) {}
+
 /// The divide by zero handler
 pub extern "x86-interrupt" fn divide_by_zero_exception(_: u32) {
     crate::VGA.stop_async();
@@ -206,6 +316,7 @@ pub fn finish_irq(irqnum: u8) {
 /// while the lock is held, so an unregister that lands part way through a handler cannot free the
 /// closure out from under the call.
 pub extern "x86-interrupt" fn generic_irq<const T: u8>(_: u32) {
+    crate::common::irq_enter();
     let handler = {
         let slot = super::IRQ_HANDLERS[T as usize].sync_lock();
         slot.as_ref().map(Arc::clone)
@@ -217,6 +328,7 @@ pub extern "x86-interrupt" fn generic_irq<const T: u8>(_: u32) {
     // acknowledges its own cause register, so acknowledging at the controller first makes the
     // controller redeliver the event that is being serviced.
     finish_irq(T);
+    crate::common::irq_exit();
 }
 
 /// The entry point for a software interrupt raised by an `int` instruction.
@@ -225,6 +337,7 @@ pub extern "x86-interrupt" fn generic_irq<const T: u8>(_: u32) {
 /// controller, so there is nothing to acknowledge, and writing one anyway would retire whichever
 /// hardware interrupt really is in service at the time.
 pub extern "x86-interrupt" fn generic_soft_irq<const T: u8>(_: u32) {
+    crate::common::irq_enter();
     let handler = {
         let slot = super::SOFT_IRQ_HANDLERS[T as usize].sync_lock();
         slot.as_ref().map(Arc::clone)
@@ -232,6 +345,7 @@ pub extern "x86-interrupt" fn generic_soft_irq<const T: u8>(_: u32) {
     if let Some(handler) = handler {
         handler.call();
     }
+    crate::common::irq_exit();
 }
 
 #[repr(align(16))]
@@ -812,6 +926,7 @@ pub extern "C" fn start32() -> ! {
     {
         let mut idt = INTERRUPT_DESCRIPTOR_TABLE.sync_lock();
         unsafe {
+            install_debug_entries(&mut idt);
             idt.set_handler_without_arg(0, divide_by_zero_exception);
             idt.set_handler_without_arg(6, invalid_opcode_exception);
             idt.set_handler(8, double_fault_exception);

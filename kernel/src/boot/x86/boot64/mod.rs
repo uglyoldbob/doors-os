@@ -94,6 +94,7 @@ pub extern "x86-interrupt" fn divide_by_zero(_: usize) {
 doors_macros::todo_item!("Make a macro to build interrupt handlers on x86");
 
 /// the debug exception handler
+#[doors_macros::config_check_equals_attr(gdbstub, "false")]
 extern "x86-interrupt" fn debug_exception(_isf: InterruptStackFrame) {
     let handle = super::EXCEPTION_HANDLERS[1].sync_lock();
     if let Some(h) = handle.as_ref() {
@@ -105,8 +106,150 @@ extern "x86-interrupt" fn debug_exception(_isf: InterruptStackFrame) {
     }
 }
 
+/// Entry for the debug exception when a gdbstub can be built.
+///
+/// A single step has to be able to stop the context it stepped, and the register set the debugger
+/// inspects afterwards has to be the one the processor actually held, so the entry saves everything
+/// the cpu did not before it decides anything.
+#[doors_macros::config_check_equals_attr(gdbstub, "true")]
+#[unsafe(naked)]
+extern "C" fn debug_exception() {
+    core::arch::naked_asm!(
+        "\
+        push rax;\
+        push rbx;\
+        push rcx;\
+        push rdx;\
+        push rsi;\
+        push rdi;\
+        push rbp;\
+        push r8;\
+        push r9;\
+        push r10;\
+        push r11;\
+        push r12;\
+        push r13;\
+        push r14;\
+        push r15;\
+        mov rbp, rsp;\
+        and rsp, -16;\
+        mov rdi, rbp;\
+        call {handler};\
+        mov rsp, rbp;\
+        pop r15;\
+        pop r14;\
+        pop r13;\
+        pop r12;\
+        pop r11;\
+        pop r10;\
+        pop r9;\
+        pop r8;\
+        pop rbp;\
+        pop rdi;\
+        pop rsi;\
+        pop rdx;\
+        pop rcx;\
+        pop rbx;\
+        pop rax;\
+        iretq",
+        handler = sym debug_rust
+    )
+}
+
+/// The debug exception, with the whole register set in reach.
+///
+/// The frame is handed over mutable and the epilogue restores from it, so anything the debugger
+/// writes here (an instruction pointer to step over a breakpoint, a modified flag) is what the
+/// context resumes with.
+#[doors_macros::config_check_equals_attr(gdbstub, "true")]
+extern "C" fn debug_rust(frame: &mut crate::gdbstub::trap::TrapFrame) {
+    // SAFETY: this is the trap entry for the exception, and the frame is the one the epilogue above
+    // restores from, which is exactly the arrangement [crate::gdbstub::trap::debug] requires.
+    if unsafe { crate::gdbstub::trap::debug(frame) } {
+        return;
+    }
+    let handle = super::EXCEPTION_HANDLERS[1].sync_lock();
+    if let Some(h) = handle.as_ref() {
+        h.call();
+    } else {
+        loop {
+            x86_64::instructions::hlt();
+        }
+    }
+}
+
 /// the breakpoint exception handler
+#[doors_macros::config_check_equals_attr(gdbstub, "false")]
 extern "x86-interrupt" fn breakpoint_exception(_isf: InterruptStackFrame) {
+    let handle = super::EXCEPTION_HANDLERS[3].sync_lock();
+    if let Some(h) = handle.as_ref() {
+        h.call();
+    } else {
+        loop {
+            x86_64::instructions::hlt();
+        }
+    }
+}
+
+/// Entry for the breakpoint exception when a gdbstub can be built.
+///
+/// This is where almost every debugger stop arrives, and it is the reason the entry cannot be an
+/// ordinary interrupt handler: a context the debugger wants held stays inside this function until
+/// the debugger lets it go, and it leaves by the epilogue below with whatever registers the
+/// debugger put in the frame.
+#[doors_macros::config_check_equals_attr(gdbstub, "true")]
+#[unsafe(naked)]
+extern "C" fn breakpoint_exception() {
+    core::arch::naked_asm!(
+        "\
+        push rax;\
+        push rbx;\
+        push rcx;\
+        push rdx;\
+        push rsi;\
+        push rdi;\
+        push rbp;\
+        push r8;\
+        push r9;\
+        push r10;\
+        push r11;\
+        push r12;\
+        push r13;\
+        push r14;\
+        push r15;\
+        mov rbp, rsp;\
+        and rsp, -16;\
+        mov rdi, rbp;\
+        call {handler};\
+        mov rsp, rbp;\
+        pop r15;\
+        pop r14;\
+        pop r13;\
+        pop r12;\
+        pop r11;\
+        pop r10;\
+        pop r9;\
+        pop r8;\
+        pop rbp;\
+        pop rdi;\
+        pop rsi;\
+        pop rdx;\
+        pop rcx;\
+        pop rbx;\
+        pop rax;\
+        iretq",
+        handler = sym breakpoint_rust
+    )
+}
+
+/// The breakpoint exception, with the whole register set in reach.
+#[doors_macros::config_check_equals_attr(gdbstub, "true")]
+extern "C" fn breakpoint_rust(frame: &mut crate::gdbstub::trap::TrapFrame) {
+    // SAFETY: the frame is the one the epilogue above restores, which is what lets the debugger both
+    // read the stopped context and change where it goes next.
+    if unsafe { crate::gdbstub::trap::breakpoint(frame) } {
+        return;
+    }
     let handle = super::EXCEPTION_HANDLERS[3].sync_lock();
     if let Some(h) = handle.as_ref() {
         h.call();
@@ -155,6 +298,7 @@ pub fn finish_irq(irqnum: u8) {
 /// while the lock is held. An unregistration that lands part way through a handler now only removes
 /// the line from the table; the call runs out against the reference cloned here.
 pub extern "x86-interrupt" fn generic_irq<const T: u8>(_isf: InterruptStackFrame) {
+    crate::common::irq_enter();
     let handler = {
         let slot = super::IRQ_HANDLERS[T as usize].sync_lock();
         slot.as_ref().map(Arc::clone)
@@ -168,6 +312,7 @@ pub extern "x86-interrupt" fn generic_irq<const T: u8>(_isf: InterruptStackFrame
     // discards the state the controller uses to notice an event that arrived while the first one
     // was still being handled.
     finish_irq(T);
+    crate::common::irq_exit();
 }
 
 /// The entry point for a software interrupt raised by an `int` instruction.
@@ -176,6 +321,7 @@ pub extern "x86-interrupt" fn generic_irq<const T: u8>(_isf: InterruptStackFrame
 /// controller, so there is nothing to acknowledge, and writing one anyway would retire whichever
 /// hardware interrupt really is in service at the time.
 pub extern "x86-interrupt" fn generic_soft_irq<const T: u8>(_isf: InterruptStackFrame) {
+    crate::common::irq_enter();
     let handler = {
         let slot = super::SOFT_IRQ_HANDLERS[T as usize].sync_lock();
         slot.as_ref().map(Arc::clone)
@@ -183,6 +329,7 @@ pub extern "x86-interrupt" fn generic_soft_irq<const T: u8>(_isf: InterruptStack
     if let Some(handler) = handler {
         handler.call();
     }
+    crate::common::irq_exit();
 }
 
 /// The general protection fault handler

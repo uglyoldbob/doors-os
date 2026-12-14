@@ -303,6 +303,22 @@ impl TcpStream {
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
     }
+
+    /// The next received thing without waiting, or [None] when nothing has arrived.
+    ///
+    /// This is the non-blocking twin of [TcpStream::read]. It exists for a reader that has to look at
+    /// this connection while it is also waiting for something else, which is what the gdbstub does:
+    /// between looks at the kernel it checks whether the debugger has typed anything, and the byte it
+    /// is checking for may never come.
+    pub fn try_read(&mut self) -> Option<Received> {
+        match self.received.get_next() {
+            Some(item) => Some(item),
+            // Nothing queued and the connection is gone: say so rather than reporting an empty wait,
+            // which is what [TcpStream::read] would answer with.
+            None if !self.alive.load(Ordering::SeqCst) => Some(Received::End),
+            None => None,
+        }
+    }
 }
 
 impl Drop for TcpStream {

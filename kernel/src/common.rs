@@ -484,6 +484,51 @@ pub fn preempt_set(count: usize) {
     PREEMPT_COUNT.store(count, Ordering::Relaxed);
 }
 
+/// How many interrupt handlers deep the currently running context is.
+///
+/// This counts hardware (and software) interrupt entries, so a non-zero value means the context is
+/// part way through servicing an interrupt and has an acknowledgement outstanding at the interrupt
+/// controller. Like [PREEMPT_COUNT] it belongs to the context, not to the processor, because a
+/// context can be switched out part way through a handler.
+static IN_IRQ: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// How many interrupt handlers this context is currently inside.
+pub fn irq_depth() -> usize {
+    IN_IRQ.load(Ordering::Relaxed)
+}
+
+/// Note that an interrupt handler has been entered.
+pub fn irq_enter() {
+    IN_IRQ.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Note that an interrupt handler has been left.
+pub fn irq_exit() {
+    IN_IRQ.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// Set the interrupt depth of the current context. Only used when switching between contexts.
+pub fn irq_depth_set(count: usize) {
+    IN_IRQ.store(count, Ordering::Relaxed);
+}
+
+/// The scheduler task id of the currently running context.
+///
+/// The scheduler keeps this inside the structure it guards, which cannot be reached from a trap
+/// handler: the tick handler holds that guard while it switches, so a breakpoint anywhere in the
+/// scheduling path would deadlock on it. The copy here exists to be read lock free.
+static RUNNING_TASK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The id of the task currently running, or 0 when the scheduler has not recorded one.
+pub fn running_task_id() -> usize {
+    RUNNING_TASK.load(Ordering::Relaxed)
+}
+
+/// Record the id of the task that has just become the running one.
+pub fn running_task_id_set(id: usize) {
+    RUNNING_TASK.store(id, Ordering::Relaxed);
+}
+
 /// A wrapper structure that allows for a thing to be wrapped with a mutex.
 pub struct Locked<A> {
     /// The lock for protecting the data

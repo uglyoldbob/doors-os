@@ -201,15 +201,53 @@ toolchains (`kernel/rust-toolchain.toml` → nightly, `user/rust-toolchain.toml`
   (`gdbstub::run_tcp`), so `make gdb`'s `target remote :12345` then connects to a port nobody is
   talking on. Reach the tcp stub through a tap on `11.11.11.0/24`, or by hand with
   `-netdev user,net=11.11.11.0/24,host=11.11.11.1,hostfwd=tcp:127.0.0.1:1234-11.11.11.12:1234`
-  and `target remote 127.0.0.1:1234`. `configs/pc32_qemu.toml` already sets `gdbstub = true`; the
-  pc64 qemu configs do not. `gdbstub_tcp_test.sh` drives that setup headlessly (attach, registers,
-  memory, breakpoint insert, reconnect) and checks the serial log for a panic after each session.
-- **The stub cannot run the target.** `continue`/`vCont` move gdbstub to its Running state, which is
-  not wired up (nothing stops the kernel, and no trap is ever reported), so the session ends and gdb
-  says "Remote connection closed". gdb only writes software breakpoints when it runs the target, so
-  a `break` followed by `continue` patches a `0xCC` into kernel text on the way out; every session
-  loop calls `DoorsTarget::restore_breakpoints()` to put it back. Keep that: the breakpoint exception
-  handler has nothing to report a trap to, and halts the machine if one is ever reached.
+  and `target remote 127.0.0.1:1234`. `configs/pc32_qemu.toml` sets `gdbstub = true`, and
+  `configs/pc64_qemu_gdb.toml` (tcp) and `configs/pc64_qemu_gdb_serial.toml` (serial) are
+  ready-made for the two transports; the plain pc64 qemu configs leave the stub off.
+  `gdbstub_tcp_test.sh` drives the tcp setup headlessly (attach, threads, registers, memory,
+  breakpoint insert and undo, `continue`, reconnect) and checks the serial log for a panic after each
+  session.
+- **A debugger stop is a trap holding its own context, or a snapshot of one that cannot be held.**
+  `continue`/`vCont` put gdbstub into its Running state and the trap side reports into it; the whole
+  arrangement is in `kernel/src/gdbstub/trap.rs`, and it is worth reading before changing anything on
+  either side. In short: the `#BP`/`#DB` entries (`boot64`/`boot32`) are naked asm that save the
+  register set the cpu did not, and the handler either *holds* that context - it stays inside the
+  handler, yielding with the interrupt flag open, until the debugger resumes it, and the frame it left
+  is what the stub reads and writes, so `bt` and `set $rax` really work - or, where holding is not
+  sound, records a *snapshot* and steps the context past the trap instruction. Holding is refused for
+  three kinds of context: one holding a spin lock (`common::preempt_get`, since only it can release
+  the lock the debugger needs), one inside an interrupt handler (`common::irq_depth`, because its
+  acknowledgement at the controller is written at the end of the handler and a handler that never ends
+  leaves the line in service), and the context carrying the session itself, recorded by
+  `trap::session_start` - over tcp that is the async executor, which is also what pumps the
+  connection, so parking it ends the debug session. `info threads` labels the difference
+  ("stopped for debugger" versus "snapshot only, not held") via `ThreadExtraInfo`.
+- **A breakpoint on a context the stub cannot hold means a resume cannot always be honoured, and the
+  session stays up anyway.** When gdb is stopped on a breakpoint and told to continue, it first removes
+  that breakpoint and asks for a single step past it. If the context is only a snapshot there is no
+  register set to set the trace flag in, so `MultiThreadResume::resume` logs that the step could not
+  be carried out and the Running loop reports it as completed (`DoorsTarget::unheld_step`) rather than
+  failing the packet: refusing ends the session over something the debugger asked for on its own
+  initiative. Stepping a genuinely held context does work, through the trace flag.
+- **Resuming a context that is sitting on a breakpoint steps it over that breakpoint**, never returns
+  onto the `0xCC`: the displaced byte goes back, the trace flag is raised, and the debug exception that
+  follows puts the trap instruction in again (`trap::step_over` and the `STEPPING` table in
+  `trap::debug`). The breakpoint table lives in `trap.rs`, not in the target, and is lock free for the
+  same reason the trap byte is cached: the handlers may not lock anything. `trap::session_end` puts
+  every patched instruction back and releases everything held; every session loop calls it, and
+  `DoorsTarget`'s `Drop` does too. Without that, a debugger that vanished mid-session would leave
+  `0xCC` in kernel text and a context spinning in its own exception handler.
+- **Scheduler threads may never run, which is why the holding path is hard to demonstrate.** A tick
+  that finds the running context holding a spin lock declines to switch at all, and the async executor
+  holds its own spin locks for the whole of a polling pass - so on a machine with a busy network stack,
+  where a task keeps itself runnable, no thread is ever switched to. The idle path used to have the
+  same problem permanently (`GlobalExecutor::run` called `idle_if` with both its locks held, so a tick
+  over a halted executor always dismissed itself and nothing but a device interrupt could run again);
+  it now decides under the locks and halts without them. `main.rs` spawns `debugger_worker_thread`
+  when the stub is built, purely so a debugger has a parkable target outside the session's own
+  context, and it prints once when it first runs - if that line is absent from the serial log, threads
+  are still being starved and any expectation of stopping one is moot. `gdbstub_tcp_test.sh` therefore
+  aims its live breakpoint at the scheduling tick rather than at a thread.
 - **Per-connection tcp memory is tight, so queue counts are not free.** `SEND_QUEUE_SIZE` and
   `RECEIVE_QUEUE_SIZE` in `modules/network/tcp.rs` are element counts of a `crossbeam` array queue,
   whose slots carry an atomic stamp beside the value, so an element costs 16 bytes, and all three
@@ -220,7 +258,10 @@ toolchains (`kernel/rust-toolchain.toml` → nightly, `user/rust-toolchain.toml`
   `GDB_PACKET_BUFFER_SIZE` in `gdbstub/runner.rs`, because the stub escapes its replies as it writes
   them and a byte the send queue refuses ends the session.
 - **A suspended task's registers are only honest for a task that has never been switched away from.**
-  `Context::stack_read`/`stack_write` (`scheduler/x86_64.rs`, `scheduler/x86.rs`) use offsets measured
+  A task the stub has *stopped* is the exception: its registers come from the `trap::TrapFrame` its own
+  exception entry left, which is exact and is also what the epilogue restores, so writes to it take
+  effect. For every other task the old limitation stands: `Context::stack_read`/`stack_write`
+  (`scheduler/x86_64.rs`, `scheduler/x86.rs`) use offsets measured
   from the saved stack pointer, which is the frame `Task::new` builds and `thread_wrapper` /
   `irq_finisher` unwind. In a task a tick did preempt, the same register block sits above the scheduler
   and timer frames that led to the switch, so its distance from the saved pointer depends on how the

@@ -142,6 +142,7 @@ impl InnerScheduler {
     /// Create a new scheduler, using the specified task id as the starting task
     pub fn new(id: TaskId, com: &IrqGuardedInner) -> Self {
         let cq = crate::common::new_irq_stream(&com, 10, 10);
+        crate::common::running_task_id_set(id.value());
         Self {
             local_tasks: Vec::new(),
             cur_task: (id, Task::running()),
@@ -155,6 +156,29 @@ impl InnerScheduler {
     /// Create an iterator over all tasks for this scheduler
     pub fn iter(&self) -> core::slice::Iter<'_, (TaskId, Task)> {
         self.local_tasks.iter()
+    }
+
+    /// Try to get thread details by thread id, including the running task
+    ///
+    /// The running task is not in [InnerScheduler::local_tasks] (the tick swaps it with the entry it
+    /// switches to), so a debugger naming the task that took a trap has to be pointed here as well.
+    /// Note that its saved [Task::context] is empty while it runs, precisely because it is the one
+    /// executing; a debugger asking about it is answered from the trap frame instead.
+    pub fn lookup_all(&self, id: TaskId) -> Option<&(TaskId, Task)> {
+        if self.cur_task.0 == id {
+            Some(&self.cur_task)
+        } else {
+            self.lookup(id)
+        }
+    }
+
+    /// Try to get mutable thread details by thread id, including the running task
+    pub fn lookup_all_mut(&mut self, id: TaskId) -> Option<&mut (TaskId, Task)> {
+        if self.cur_task.0 == id {
+            Some(&mut self.cur_task)
+        } else {
+            self.lookup_mut(id)
+        }
     }
 
     /// Try to get thread details by thread id
@@ -270,18 +294,24 @@ impl Scheduler {
                 drop(timer);
                 return;
             }
-            let next_task_index = this.next_task_index;
+            // The stored index is taken modulo the list. A task that completes is removed from the
+            // list, and the tick that lands afterwards has to stay inside what is left rather than
+            // index past its end.
+            let next_task_index = this.next_task_index % this.local_tasks.len();
             let t: &mut InnerScheduler = &mut this;
             if t.cur_task.1.context.is_some() {
                 Self::panic(1);
             }
             match t.local_tasks[next_task_index].1.status {
                 TaskStatus::Runnable => {
-                    if (t.next_task_index + 2) < t.local_tasks.len() {
-                        t.next_task_index += 1;
-                    } else {
-                        t.next_task_index = 0;
-                    }
+                    // Ask for the entry after this one on the next tick, wrapping round the list.
+                    //
+                    // This used to advance only while `(index + 2) < len`, which never visited the
+                    // last entry: a task added once two others were already there was swapped into
+                    // the running slot by nothing, and so never executed at all. A debugger cannot
+                    // stop a task that never runs, however it is named, and neither can anything else
+                    // that expects the kernel to multitask more than two threads.
+                    t.next_task_index = (next_task_index + 1) % t.local_tasks.len();
                     t.local_tasks[next_task_index].1.page_table_data.install();
                     let new_context = match t.local_tasks[next_task_index].1.context.take() {
                         Some(c) => c,
@@ -290,16 +320,19 @@ impl Scheduler {
                     let mut old_context = Context::default();
                     unsafe { Context::thread_save(&mut old_context) };
                     old_context.preempt = crate::common::preempt_get();
+                    old_context.irq = crate::common::irq_depth();
                     if t.cur_task.1.context.replace(old_context).is_some() {
                         Self::panic(3);
                     }
                     core::mem::swap(&mut t.local_tasks[next_task_index], &mut t.cur_task);
+                    crate::common::running_task_id_set(t.cur_task.0.value());
                     drop(this);
                     if let Some(t) = timer.upgrade() {
                         t.start_oneshot();
                     }
                     drop(timer);
                     crate::common::preempt_set(new_context.preempt);
+                    crate::common::irq_depth_set(new_context.irq);
                     return unsafe { Context::thread_restore(&new_context) };
                 }
                 TaskStatus::Completed => {

@@ -382,10 +382,25 @@ impl GlobalExecutor {
                     e.spawn_task(t.1).unwrap();
                 }
             }
-            {
+            // Work out whether there is nothing left to do under the locks, then let them go before
+            // halting.
+            //
+            // This used to call `idle_if` with both locks still held. They are spin locks, and a
+            // context holding one has a non-zero preempt count, which is exactly what
+            // [crate::scheduler::Scheduler::handle_interrupt] refuses to switch away from. A tick that
+            // arrived over a halted lock holder therefore re-armed itself and went straight back to the
+            // halt, so nothing else ran at all: every thread stayed unscheduled for as long as the
+            // executor had nothing to poll, including the thread a debugger is trying to stop.
+            //
+            // [crate::idle_if] is still what halts, because opening the interrupt flag and halting are
+            // a single operation there: a wake-up raised between the check and the halt cannot be lost.
+            let nothing_to_do = {
                 let e = self.executor.sync_lock();
                 let t = self.local_tasks.sync_lock();
-                crate::idle_if(|| e.task_list_empty() && t.is_empty());
+                e.task_list_empty() && t.is_empty()
+            };
+            if nothing_to_do {
+                crate::idle_if(|| nothing_to_do);
             }
         }
     }
