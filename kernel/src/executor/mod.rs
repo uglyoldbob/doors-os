@@ -392,15 +392,26 @@ impl GlobalExecutor {
             // halt, so nothing else ran at all: every thread stayed unscheduled for as long as the
             // executor had nothing to poll, including the thread a debugger is trying to stop.
             //
-            // [crate::idle_if] is still what halts, because opening the interrupt flag and halting are
-            // a single operation there: a wake-up raised between the check and the halt cannot be lost.
-            let nothing_to_do = {
+            // The first check is only a guess about whether it is worth entering the critical section;
+            // the answer that decides the halt has to be produced inside the closure, because
+            // [crate::idle_if] masks interrupts before it calls `f` and only a wake-up raised from that
+            // point on is covered by opening the interrupt flag and halting atomically. A wake-up that
+            // landed between the locks above and that mask left a task sitting on the run queue while
+            // this context halted, and the queue is not revisited until some *other* interrupt arrives:
+            // a tick of latency per wake while the tick runs, and a stall with nothing left to raise an
+            // interrupt on a machine that has no periodic timer. The guards drop when the closure
+            // returns, so the halt is still taken lock free.
+            let maybe_idle = {
                 let e = self.executor.sync_lock();
                 let t = self.local_tasks.sync_lock();
                 e.task_list_empty() && t.is_empty()
             };
-            if nothing_to_do {
-                crate::idle_if(|| nothing_to_do);
+            if maybe_idle {
+                crate::idle_if(|| {
+                    let e = self.executor.sync_lock();
+                    let t = self.local_tasks.sync_lock();
+                    e.task_list_empty() && t.is_empty()
+                });
             }
         }
     }

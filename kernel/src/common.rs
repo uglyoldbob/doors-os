@@ -48,22 +48,46 @@ pub fn idle() {
     unsafe { core::arch::asm!("wfi", options(nomem, preserves_flags)) };
 }
 
-/// Code to conditionally idle the system based on a closure
+/// Code to conditionally idle the system based on a closure.
+///
+/// The caller's interrupt state comes back unchanged: the mask is put back the way it was found and
+/// never simply set, so this is safe to call from inside a section that has deliberately closed
+/// interrupts, on the same rule as
+/// [crate::kernel::SystemTrait::disable_interrupts_for]. A section that enabled on exit would hand a
+/// pending interrupt a window inside that outer section, which is how the serial guard used to reopen
+/// interrupts at an arbitrary point in someone else's critical section.
+///
+/// The check and the halt must not be separated by any point at which an interrupt can be taken,
+/// because a wake-up raised there is missed until some later interrupt arrives. That is closed by
+/// masking before `f` runs and then reopening the flag and halting as one operation. Note that
+/// [crate::kernel::SystemTrait::disable_interrupts_for] cannot be used to wrap `f` for this: it
+/// restores the flag before returning, which reopens exactly the gap between the check and the halt.
 #[cfg(target_arch = "arm")]
 pub fn idle_if(mut f: impl FnMut() -> bool) {
-    // On cortex-m a pending enabled interrupt will still wake a wfi even when PRIMASK is set,
-    // so disabling interrupts before the check closes the race without missing a wake.
-    crate::SYSTEM.read().disable_interrupts();
+    // On cortex-m a pending enabled interrupt wakes a wfi even with PRIMASK set, so the mask does not
+    // have to be held across the halt to avoid losing a wake-up. It is closed only for a caller that
+    // had it open, and only to make the check below uninterrupted; a caller that arrived masked is
+    // left masked and still wakes. Its wake-up window is however not closed, because nothing can be
+    // closed there without changing the state that caller asked to keep.
+    let open = interrupt_state_saved_and_masked();
     if f() {
         unsafe { core::arch::asm!("wfi", options(nomem, preserves_flags)) };
     }
-    crate::SYSTEM.read().enable_interrupts();
+    if open {
+        crate::SYSTEM.read().enable_interrupts();
+    }
 }
 
-/// Code to conditionally idle the system based on a closure
+/// Code to conditionally idle the system based on a closure.
+///
+/// The contract is the same on every architecture and is documented on the arm version above.
 #[cfg(target_arch = "x86_64")]
 pub fn idle_if(mut f: impl FnMut() -> bool) {
-    crate::SYSTEM.read().disable_interrupts();
+    if !interrupt_state_saved_and_masked() {
+        // Halting with the flag closed would sleep until an NMI, and opening the flag is not this
+        // function's to do, so a caller that arrived masked is not idled at all.
+        return;
+    }
     if f() {
         x86_64::instructions::interrupts::enable_and_hlt();
     } else {
@@ -71,16 +95,52 @@ pub fn idle_if(mut f: impl FnMut() -> bool) {
     }
 }
 
-/// Code to conditionally idle the system based on a closure
+/// Code to conditionally idle the system based on a closure.
+///
+/// The contract is the same on every architecture and is documented on the arm version above.
 #[cfg(target_arch = "x86")]
 pub fn idle_if(mut f: impl FnMut() -> bool) {
-    crate::SYSTEM.read().disable_interrupts();
+    if !interrupt_state_saved_and_masked() {
+        // Halting with the flag closed would sleep until an NMI, and opening the flag is not this
+        // function's to do, so a caller that arrived masked is not idled at all.
+        return;
+    }
     if f() {
-        unsafe { x86::irq::enable() };
-        unsafe { x86::halt() };
+        // Opening the interrupt flag and halting in one asm block, so that nothing can be scheduled
+        // between them. The flag opens at the `sti`, so if anything at all executed before the `hlt`,
+        // an interrupt taken in that gap could raise the very wake-up `f` has just tested absent, and
+        // the halt would then sleep with work on the run queue until some other interrupt arrived. The
+        // STI shadow is what makes even the adjacent pair correct: a pending interrupt is not
+        // recognised until after `hlt` has been fetched, so it wakes the halt again at once rather than
+        // being lost. This is the sequence `x86_64::instructions::interrupts::enable_and_hlt` emits,
+        // which is why the 64-bit version above needs no local asm; the `x86` crate has no equivalent.
+        // It is a guarantee rather than an observed fix here: as two separate statements the pair still
+        // came out adjacent, because an `asm!("sti")` with no `nomem` is a compiler memory barrier.
+        unsafe {
+            core::arch::asm!("sti; hlt", options(nomem, nostack));
+        }
     } else {
         crate::SYSTEM.read().enable_interrupts();
     }
+}
+
+/// Report whether interrupts were open, and close them if they were.
+///
+/// Returns what the state was, which the caller owes a matching
+/// [crate::kernel::SystemTrait::enable_interrupts] for when it reports true. The guard on
+/// [crate::SYSTEM] is dropped here rather than handed back: it is a spin lock, and holding it across
+/// a halt would keep any writer waiting for the whole of the idle.
+///
+/// Reading the flag and masking it do not have to be one step. An interrupt taken between the two
+/// runs and is retired through its own frame with the flag as it was, so what is returned here still
+/// describes the calling context.
+fn interrupt_state_saved_and_masked() -> bool {
+    let sys = crate::SYSTEM.read();
+    let open = sys.interrupts_enabled();
+    if open {
+        sys.disable_interrupts();
+    }
+    open
 }
 
 /// This trait is implemented for things safe to use in an interrupt context
